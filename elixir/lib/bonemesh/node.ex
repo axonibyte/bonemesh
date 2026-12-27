@@ -108,7 +108,7 @@ defmodule Bonemesh.Node do
     # to the process that owns the socket needs no sleep and no kill.
     for {_peer, e} <- s.links do
       Kernel.send(e.pid, {:send, Message.bye("shutdown")})
-      Kernel.send(e.pid, :close)
+      Kernel.send(e.pid, :close_after_flush)
     end
 
     :ok
@@ -340,7 +340,8 @@ defmodule Bonemesh.Node do
   defp teardown(s, key, pid) do
     case s.links[key] do
       %{pid: ^pid} ->
-        Kernel.send(pid, :close)
+        # Deliver whatever is already queued (the idle bye, most often) first.
+        Kernel.send(pid, :close_after_flush)
         %{s | links: Map.delete(s.links, key), routing: Routing.remove_neighbor(s.routing, key)}
 
       _ ->
@@ -632,7 +633,8 @@ defmodule Bonemesh.Node do
       rekey_hs: nil,
       rekey_session: nil,
       rekey_started_at: 0,
-      epoch: 0
+      epoch: 0,
+      writer: nil
     }
 
     pid =
@@ -643,7 +645,7 @@ defmodule Bonemesh.Node do
             write_keylog(0, initiator, session.send_key, session.receive_key, h, tun.keylog_path)
             GenServer.cast(node, {:link_th, peer, self(), th_prefix(h)})
             :inet.setopts(socket, active: :once)
-            link_loop(ls)
+            link_loop(%{ls | writer: spawn(fn -> writer_loop(socket) end)})
         end
       end)
 
@@ -734,26 +736,41 @@ defmodule Bonemesh.Node do
             # end able to seal one last frame. Best effort; the close follows
             # either way.
             {carrier, _session} = Transport.seal(ls.session, Message.bye("protocol-error"))
-            :gen_tcp.send(socket, Frame.encode(carrier))
-            :gen_tcp.close(socket)
+            Kernel.send(ls.writer, {:write, Frame.encode(carrier)})
+            close_after_flush(ls)
             GenServer.cast(ls.node, {:link_down, ls.peer, self()})
         end
 
       {:send, inner} ->
+        # Seal here, so wire order is seal order, and hand the frame to the
+        # writer rather than sending it from this process: a send that blocks on
+        # a peer that has stopped reading must never stop this process reading,
+        # or two such peers wedge each other for good (D26).
         {carrier, session} = Transport.seal(ls.session, inner)
-        :gen_tcp.send(socket, Frame.encode(carrier))
+        Kernel.send(ls.writer, {:write, Frame.encode(carrier)})
         link_loop(%{ls | session: session})
+
+      {:writer_pid, from} ->
+        # Test seam: lets a test watch the writer's queue and its exit.
+        Kernel.send(from, {:writer_pid, ls.writer})
+        link_loop(ls)
 
       :maybe_rekey ->
         link_loop(maybe_rekey(ls))
 
       {:tcp_closed, ^socket} ->
+        Process.exit(ls.writer, :kill)
         GenServer.cast(ls.node, {:link_down, ls.peer, self()})
 
       :close ->
-        # Displaced by a reconnect: shut down without withdrawing routes (the
-        # node has already handed the peer to the new link).
+        # Displaced by a reconnect, or lost a dial tiebreak: shut down now,
+        # without withdrawing routes (the node has already handed the peer to the
+        # new link) and with nothing worth delivering.
+        Process.exit(ls.writer, :kill)
         :gen_tcp.close(socket)
+
+      :close_after_flush ->
+        close_after_flush(ls)
 
       _ ->
         link_loop(ls)
@@ -783,7 +800,7 @@ defmodule Bonemesh.Node do
         c = ls.cfg
         hs = Handshake.initiator(c.mesh, c.root_public, System.system_time(:second), c.cert, c.id_public, c.id_private)
         {m1, hs} = Handshake.write_message1(hs)
-        session = seal_send(ls.session, ls.socket, rekey_msg(Message.new_mid(), 1, m1))
+        session = seal_send(ls.session, ls.writer, rekey_msg(Message.new_mid(), 1, m1))
         %{ls | session: session, rekey_hs: hs, rekey_started_at: now}
 
       true ->
@@ -799,7 +816,7 @@ defmodule Bonemesh.Node do
   defp handle_rekey(ls, %{"phase" => phase, "mid" => mid} = m) do
     body = if is_binary(m["body"]), do: Base.decode64!(m["body"]), else: <<>>
     c = ls.cfg
-    sock = ls.socket
+    sock = ls.writer
 
     case phase do
       1 ->
@@ -874,11 +891,66 @@ defmodule Bonemesh.Node do
   defp rekey_msg(mid, phase, body),
     do: %{"type" => "rekey", "mid" => mid, "phase" => phase, "body" => Base.encode64(body)}
 
-  # Seals and writes a frame on the link, returning the advanced session.
-  defp seal_send(session, socket, inner) do
+  # Seals a frame and queues it on the link's writer, returning the advanced
+  # session.
+  defp seal_send(session, writer, inner) do
     {carrier, session} = Transport.seal(session, inner)
-    :gen_tcp.send(socket, Frame.encode(carrier))
+    Kernel.send(writer, {:write, Frame.encode(carrier)})
     session
+  end
+
+  # How long a deliberate close waits for queued frames to reach a peer that has
+  # stopped reading (the same 5000 ms the JS port's closeAfterFlush uses, D23).
+  @flush_deadline_ms 5000
+
+  # A link's writer (D26): the only process that sends on the link's socket. Its
+  # mailbox is the outbound queue -- unbounded, as the JS and Python ports' socket
+  # buffers always were -- so the link process never blocks on a send and always
+  # goes back to reading. On a failed send it closes the socket and stops.
+  defp writer_loop(socket) do
+    receive do
+      {:write, bytes} ->
+        case :gen_tcp.send(socket, bytes) do
+          :ok -> writer_loop(socket)
+          {:error, _} -> :gen_tcp.close(socket)
+        end
+
+      :close_after_flush ->
+        # Every {:write} sent before this message has been sent: mailbox order.
+        :gen_tcp.close(socket)
+
+      _ ->
+        writer_loop(socket)
+    end
+  end
+
+  # Ends the link after delivering what is already queued -- the bye, most often.
+  # The link process stops reading (so no frame is handled for a link the node has
+  # let go of) and hands the socket to its writer, which must outlive it: the
+  # socket closes when its owner exits. A deadline kills the writer, and with it
+  # the socket, if the peer never reads.
+  defp close_after_flush(ls) do
+    :inet.setopts(ls.socket, active: false)
+    w = ls.writer
+
+    case :gen_tcp.controlling_process(ls.socket, w) do
+      :ok ->
+        Kernel.send(w, :close_after_flush)
+
+        spawn(fn ->
+          ref = Process.monitor(w)
+
+          receive do
+            {:DOWN, ^ref, :process, _, _} -> :ok
+          after
+            @flush_deadline_ms -> Process.exit(w, :kill)
+          end
+        end)
+
+      _ ->
+        # The writer is already gone (its send failed); nothing can be delivered.
+        :gen_tcp.close(ls.socket)
+    end
   end
 
   defp report_epoch(ls, epoch),

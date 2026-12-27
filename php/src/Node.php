@@ -20,6 +20,11 @@ final class Node
     private array $conns = [];
     /** @var array<string, int> lowercase label -> socket id */
     private array $links = [];
+    /**
+     * Links already let go of whose queued frames are still being delivered (D26):
+     * socket id -> ['sock' => resource, 'out' => string, 'deadline' => float].
+     */
+    private array $closing = [];
     /** @var callable[] */
     private array $listeners = [];
     /** @var callable[] invoked with each ack/nak addressed to this node */
@@ -353,11 +358,51 @@ final class Node
         if (($inner['type'] ?? null) === 'data') {
             $this->conns[$id]['lastData'] = self::nowMs();
         }
-        $frame = Frame::encode($this->conns[$id]['transport']->seal($inner));
-        return self::writeAll($this->conns[$id]['sock'], $frame);
+        return $this->queue($id, Frame::encode($this->conns[$id]['transport']->seal($inner)));
     }
 
-    // Writes a whole frame, looping until every byte is out.
+    // Queues a sealed frame on an established conn and writes what the socket will
+    // take now, without waiting for the rest (D26).
+    //
+    // A send used to loop in writeAll until the whole frame was out, waiting up to
+    // 5 s for a peer that had stopped reading -- and this port's one loop does all
+    // of its reading too, so while it waited nothing was read: two nodes writing
+    // to each other faster than the other read each stalled the other, and after
+    // the 5 s a frame half on the wire was abandoned, which the peer can only read
+    // as a broken session. The remainder now waits in the conn's 'out' buffer and
+    // serve() writes it whenever the socket is writable, between reads. Like the
+    // JS and Python ports' socket buffers, the queue is unbounded.
+    private function queue(int $id, string $frame): bool
+    {
+        if (!isset($this->conns[$id])) {
+            return false;
+        }
+        $this->conns[$id]['out'] = ($this->conns[$id]['out'] ?? '') . $frame;
+        return $this->flushConn($id);
+    }
+
+    // Writes as much of a conn's queue as the socket takes right now. Returns false
+    // only if the socket has failed; the queue is then dropped, and the close is
+    // left to the read side, which sees the same failure -- as before, when a
+    // failed write only reported false.
+    private function flushConn(int $id): bool
+    {
+        $out = $this->conns[$id]['out'] ?? '';
+        if ($out === '') {
+            return true;
+        }
+        $n = @fwrite($this->conns[$id]['sock'], $out);
+        if ($n === false) {
+            $this->conns[$id]['out'] = '';
+            return false;
+        }
+        $this->conns[$id]['out'] = (string) substr($out, $n);
+        return true;
+    }
+
+    // Writes a whole frame, looping until every byte is out. Used only for the
+    // handshake now, where the peer is reading by construction; an established
+    // link's frames go through queue() instead, which never waits (D26).
     //
     // This port's sockets are non-blocking (stream_set_blocking(..., false)), and on a
     // non-blocking stream fwrite() writes only what fits in the kernel buffer and
@@ -413,13 +458,28 @@ final class Node
             if ($this->server !== null) {
                 $read[] = $this->server;
             }
+            $write = [];
             foreach ($this->conns as $conn) {
                 $read[] = $conn['sock'];
+                if (($conn['out'] ?? '') !== '') {
+                    $write[] = $conn['sock'];
+                }
             }
-            $write = null;
+            foreach ($this->closing as $c) {
+                $write[] = $c['sock'];
+            }
             $except = null;
-            $n = @stream_select($read, $write, $except, 0, 200000);
+            $n = ($read === [] && $write === [])
+                ? (usleep(200000) ?? 0)
+                : @stream_select($read, $write, $except, 0, 200000);
             if ($n !== false) {
+                foreach ($write as $w) {
+                    $wid = (int) $w;
+                    if (isset($this->conns[$wid])) {
+                        $this->flushConn($wid);
+                    }
+                }
+                $this->flushClosing(0.0);
                 foreach ($read as $r) {
                     if ($this->server !== null && $r === $this->server) {
                         $this->accept();
@@ -590,7 +650,7 @@ final class Node
     private function sendRaw(int $id, array $inner): void
     {
         if (isset($this->conns[$id])) {
-            self::writeAll($this->conns[$id]['sock'], Frame::encode($this->conns[$id]['transport']->seal($inner)));
+            $this->queue($id, Frame::encode($this->conns[$id]['transport']->seal($inner)));
         }
     }
 
@@ -606,10 +666,12 @@ final class Node
             fclose($this->server);
             $this->server = null;
         }
-        foreach ($this->conns as $conn) {
-            @fclose($conn['sock']);
+        foreach (array_keys($this->conns) as $id) {
+            $this->closeConn($id);
         }
-        $this->conns = [];
+        // Nothing runs serve() after kill, so deliver the queued byes here,
+        // bounded by the same deadline closeConn gives each of them.
+        $this->flushClosing(self::FLUSH_DEADLINE_S);
     }
 
     private function accept(): void
@@ -697,18 +759,62 @@ final class Node
     // Closes a connection and withdraws routes through it — but only if this
     // conn is still the current link for its peer. A reconnect may have replaced
     // it, and a stale conn's death must not withdraw the live link's routes.
+    //
+    // What is already queued (a bye, most often) is still delivered: the conn
+    // stops reading and moves to $closing, which serve() flushes and closes, for
+    // at most FLUSH_DEADLINE_S so a peer that never reads cannot hold it open.
     private function closeConn(int $id): void
     {
         if (!isset($this->conns[$id])) {
             return;
         }
         $peer = $this->conns[$id]['peer'] ?? null;
-        @fclose($this->conns[$id]['sock']);
+        $out = $this->conns[$id]['out'] ?? '';
+        if ($out !== '') {
+            @stream_socket_shutdown($this->conns[$id]['sock'], STREAM_SHUT_RD);
+            $this->closing[$id] = [
+                'sock' => $this->conns[$id]['sock'],
+                'out' => $out,
+                'deadline' => microtime(true) + self::FLUSH_DEADLINE_S,
+            ];
+        } else {
+            @fclose($this->conns[$id]['sock']);
+        }
         unset($this->conns[$id]);
         if ($peer !== null && ($this->links[strtolower($peer)] ?? null) === $id) {
             unset($this->links[strtolower($peer)]);
             $this->table->removeNeighbor($peer);
         }
+    }
+
+    // How long a deliberate close waits for queued frames to reach a peer that has
+    // stopped reading (the same 5000 ms the JS port's closeAfterFlush uses, D23).
+    private const FLUSH_DEADLINE_S = 5.0;
+
+    // Writes what the closing sockets will take, closing each once it is drained
+    // or past its deadline. With $wait > 0, keeps at it for up to that long.
+    private function flushClosing(float $wait): void
+    {
+        $until = microtime(true) + $wait;
+        do {
+            foreach ($this->closing as $id => $c) {
+                $n = @fwrite($c['sock'], $c['out']);
+                $left = $n === false ? '' : (string) substr($c['out'], $n);
+                if ($left === '' || microtime(true) >= $c['deadline']) {
+                    @fclose($c['sock']);
+                    unset($this->closing[$id]);
+                } else {
+                    $this->closing[$id]['out'] = $left;
+                }
+            }
+            if ($this->closing === [] || microtime(true) >= $until) {
+                return;
+            }
+            $read = null;
+            $write = array_column($this->closing, 'sock');
+            $except = null;
+            @stream_select($read, $write, $except, 0, 50000);
+        } while (true);
     }
 
     /** @param resource $sock */

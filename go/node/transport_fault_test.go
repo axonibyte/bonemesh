@@ -167,7 +167,7 @@ func TestProtocolErrorAnnouncesOnTheFaultingLinkNotTheCurrentOne(t *testing.T) {
 	sess1, sess2 := dummySession("peer"), dummySession("peer")
 	n.register("peer", a1, bufio.NewReader(a1), sess1, true)
 	faulting := n.links["peer"]
-	lk2 := &link{conn: a2, transport: transport.New(sess2), initiator: true}
+	lk2 := &link{conn: a2, out: newOutbox(a2), transport: transport.New(sess2), initiator: true}
 	n.mu.Lock()
 	n.links["peer"] = lk2 // a reconnect won; the faulting link is now stale
 	n.mu.Unlock()

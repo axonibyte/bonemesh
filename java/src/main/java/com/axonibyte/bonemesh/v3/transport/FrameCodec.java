@@ -134,11 +134,20 @@ public final class FrameCodec {
    */
   public static void writeFrame(OutputStream out, JSONObject object, int cap)
       throws FrameException, IOException {
+    out.write(encodeFrame(object, cap));
+    out.flush();
+  }
+
+  /**
+   * Encodes one frame -- the object's JSON plus its terminating newline --
+   * refusing one that would exceed {@code cap}.
+   */
+  public static byte[] encodeFrame(JSONObject object, int cap) throws FrameException {
     byte[] body = object.toString().getBytes(StandardCharsets.UTF_8);
     if(body.length + 1 > cap) throw new FrameException("oversize");
-    out.write(body);
-    out.write('\n');
-    out.flush();
+    byte[] line = java.util.Arrays.copyOf(body, body.length + 1);
+    line[body.length] = '\n';
+    return line;
   }
 
   private static String strictUtf8(byte[] bytes) throws CharacterCodingException {

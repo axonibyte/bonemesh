@@ -8,11 +8,11 @@
 package node
 
 import (
-	"errors"
 	"bufio"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -44,7 +44,10 @@ type Config struct {
 }
 
 type link struct {
-	conn      net.Conn
+	conn net.Conn
+	// out is the only path to conn for sealed frames (D26): pushes never block,
+	// so a peer that stops reading can never stall this link's read loop.
+	out       *outbox
 	transport *transport.Transport
 	mu        sync.Mutex
 	// initiator records whether this node dialed the connection this link
@@ -408,7 +411,7 @@ func (n *Node) respond(conn net.Conn) {
 // on exactly one session.
 func (n *Node) register(peer string, conn net.Conn, r *bufio.Reader, sess *handshake.Session, initiator bool) bool {
 	now := nowMillis()
-	lk := &link{conn: conn, transport: transport.New(sess), initiator: initiator, establishedAt: now, th: thPrefix(sess)}
+	lk := &link{conn: conn, out: newOutbox(conn), transport: transport.New(sess), initiator: initiator, establishedAt: now, th: thPrefix(sess)}
 	lk.lastInbound.Store(now)
 	lk.lastData.Store(now)
 
@@ -428,7 +431,7 @@ func (n *Node) register(peer string, conn net.Conn, r *bufio.Reader, sess *hands
 
 	if !keepNew {
 		// This new link lost the tiebreak; drop it and keep the existing one.
-		conn.Close()
+		lk.out.destroy()
 		return false
 	}
 	if prev != nil && prev != lk {
@@ -436,7 +439,7 @@ func (n *Node) register(peer string, conn net.Conn, r *bufio.Reader, sess *hands
 		// close it so its socket and reader goroutine do not linger. Its
 		// deregister is identity-guarded, so its death cannot withdraw this
 		// new link's routes.
-		prev.conn.Close()
+		prev.out.destroy()
 	}
 	n.table.ObserveNeighbor(peer, 1) // optimistic seed so it is immediately routable
 	go n.readLoop(peer, r, lk)
@@ -454,6 +457,9 @@ func (n *Node) readLoop(peer string, r *bufio.Reader, lk *link) {
 			}
 			n.deregister(peer, lk)
 			return
+		}
+		if lk.out.isClosing() {
+			return // closed while the flush runs: handle nothing more (D26)
 		}
 		n.capture(lk.initiator, false, carrier)
 		lk.mu.Lock()
@@ -494,14 +500,15 @@ func (n *Node) protocolError(lk *link) {
 	defer lk.mu.Unlock()
 	carrier := lk.transport.Seal(message.Bye("protocol-error"))
 	n.capture(lk.initiator, true, carrier)
-	_, _ = lk.conn.Write(frame.Encode(carrier))
+	lk.out.push(frame.Encode(carrier))
 }
 
 // deregister removes a dropped link and withdraws routes through it — but only
 // if this is still the current link for peer (a reconnect may have replaced it,
 // in which case the stale link's death must not withdraw the live link's routes).
 func (n *Node) deregister(peer string, lk *link) {
-	lk.conn.Close()
+	// Deliver whatever is already queued (a bye, most often) before closing.
+	lk.out.closeAfterFlush()
 	n.mu.Lock()
 	wasCurrent := n.links[lower(peer)] == lk
 	if wasCurrent {
@@ -830,7 +837,7 @@ func (n *Node) writeLocked(lk *link, inner map[string]any) {
 	}
 	carrier := lk.transport.Seal(inner)
 	n.capture(lk.initiator, true, carrier)
-	_, _ = lk.conn.Write(frame.Encode(carrier))
+	lk.out.push(frame.Encode(carrier))
 }
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
@@ -933,12 +940,14 @@ func (n *Node) sendToLink(label string, inner map[string]any) bool {
 	if inner["type"] == "data" {
 		lk.lastData.Store(nowMillis())
 	}
+	// Seal under the link's lock, so wire order is seal order, and queue the
+	// frame rather than writing it here: a write that blocks on a peer that has
+	// stopped reading must never hold this lock, which the read loop needs (D26).
 	lk.mu.Lock()
 	defer lk.mu.Unlock()
 	carrier := lk.transport.Seal(inner)
 	n.capture(lk.initiator, true, carrier)
-	_, err := lk.conn.Write(frame.Encode(carrier))
-	return err == nil
+	return lk.out.push(frame.Encode(carrier))
 }
 
 // Kill stops the node.
@@ -960,7 +969,7 @@ func (n *Node) Kill() error {
 	close(n.done)
 	n.mu.Lock()
 	for _, lk := range n.links {
-		lk.conn.Close()
+		lk.out.closeAfterFlush() // the shutdown bye is queued; deliver it
 	}
 	n.mu.Unlock()
 	return err

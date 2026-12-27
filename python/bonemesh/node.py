@@ -31,6 +31,9 @@ from bonemesh.tunables import load_tunables
 
 DEDUP_WINDOW = 4096
 HEARTBEAT_S = 1.0
+# How long a deliberate close waits for queued frames to reach a peer that has
+# stopped reading (the same 5000 ms the JS port's closeAfterFlush uses, D23/D26).
+FLUSH_DEADLINE_S = 5.0
 RETRY_QUEUE_MAX = 64
 
 
@@ -182,8 +185,16 @@ class Node:
 
     @staticmethod
     def _close(link: _Link) -> None:
+        """Close a link after delivering what is already queued -- a bye, most often.
+
+        `writer.close()` flushes the transport's buffer before closing, but with
+        no limit: a peer that never reads could hold the socket open indefinitely.
+        So it is aborted after FLUSH_DEADLINE_S, the bound every port's close now
+        has (the JS port's closeAfterFlush since D23, the rest since D26).
+        """
         try:
             link.writer.close()
+            asyncio.get_running_loop().call_later(FLUSH_DEADLINE_S, link.writer.transport.abort)
         except Exception:
             pass
 

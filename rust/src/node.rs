@@ -20,6 +20,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::handshake::Handshake;
+use crate::outbox::Outbox;
 use crate::routing;
 use crate::transport::Transport;
 use crate::{chunk, frame, message};
@@ -35,7 +36,9 @@ pub struct Config {
 }
 
 struct Link {
-    write: TcpStream,
+    /// The only path to the socket's write side for sealed frames (D26): a push
+    /// never blocks, so a peer that stops reading cannot stall the read loop.
+    out: Outbox,
     transport: Transport,
     /// Whether this node dialed the connection this link runs over
     /// (protocol.md §3: the simultaneous-dial tiebreak needs to know who
@@ -379,7 +382,7 @@ impl Node {
         let links: Vec<_> = self.inner.links.lock().unwrap().drain().collect();
         for (_peer, link) in links {
             if let Ok(l) = link.lock() {
-                let _ = l.write.shutdown(std::net::Shutdown::Both);
+                l.out.close_after_flush(); // the shutdown bye is queued; deliver it
             }
         }
 
@@ -437,7 +440,7 @@ fn register(
 ) -> bool {
     let now = now_millis();
     let link = Arc::new(Mutex::new(Link {
-        write,
+        out: Outbox::new(write),
         transport,
         initiator,
         th: th.to_string(),
@@ -470,12 +473,12 @@ fn register(
 
     if !keep_new {
         // The new link lost the tiebreak; drop it and keep the existing one.
-        link.lock().unwrap().write.shutdown(std::net::Shutdown::Both).ok();
+        link.lock().unwrap().out.destroy();
         return false;
     }
     if let Some(old) = displaced {
         if !Arc::ptr_eq(&old, &link) {
-            old.lock().unwrap().write.shutdown(std::net::Shutdown::Both).ok();
+            old.lock().unwrap().out.destroy();
         }
     }
     inner.table.lock().unwrap().observe_neighbor(peer, 1); // optimistic seed
@@ -500,6 +503,9 @@ fn read_loop(inner: Arc<Inner>, peer: String, mut reader: BufReader<TcpStream>, 
                 break;
             }
         };
+        if link.lock().unwrap().out.is_closing() {
+            break; // closed while the flush runs: handle nothing more (D26)
+        }
         let carrier: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(_) => {
@@ -690,6 +696,8 @@ fn deliver_ack(inner: &Arc<Inner>, msg: Value) {
 // a reconnect may have replaced it, and the stale link's death must not
 // withdraw the live link's routes.
 fn deregister(inner: &Arc<Inner>, peer: &str, link: &Arc<Mutex<Link>>) {
+    // Deliver whatever is already queued (a bye, most often) before closing.
+    link.lock().unwrap().out.close_after_flush();
     let key = peer.to_lowercase();
     let was_current = {
         let mut links = inner.links.lock().unwrap();
@@ -823,8 +831,7 @@ fn write_locked(l: &mut Link, inner_msg: &Value) {
         l.last_data = now_millis();
     }
     let carrier = l.transport.seal(inner_msg);
-    let bytes = frame::encode(&carrier);
-    let _ = l.write.write_all(&bytes).and_then(|_| l.write.flush());
+    l.out.push(frame::encode(&carrier));
 }
 
 // Drives the initiator side of a periodic rekey (F5): abandon a stalled pre-swap
@@ -1011,8 +1018,7 @@ fn write_keylog(inner: &Arc<Inner>, epoch: i64, i2r: &[u8], r2i: &[u8], h: &[u8]
 fn protocol_error(link: &Arc<Mutex<Link>>) {
     let mut l = link.lock().unwrap();
     let carrier = l.transport.seal(&message::bye(Some("protocol-error")));
-    let bytes = frame::encode(&carrier);
-    let _ = l.write.write_all(&bytes).and_then(|_| l.write.flush());
+    l.out.push(frame::encode(&carrier));
 }
 
 fn send_to_link(inner: &Arc<Inner>, label: &str, inner_msg: &Value) -> bool {
@@ -1020,13 +1026,16 @@ fn send_to_link(inner: &Arc<Inner>, label: &str, inner_msg: &Value) -> bool {
     match link {
         None => false,
         Some(link) => {
+            // Seal under the link's mutex, so wire order is seal order, and queue
+            // the frame rather than writing it here: a write that blocks on a
+            // peer that has stopped reading must never hold this mutex, which
+            // the read loop needs (D26).
             let mut l = link.lock().unwrap();
             if inner_msg["type"] == "data" {
                 l.last_data = now_millis();
             }
             let carrier = l.transport.seal(inner_msg);
-            let bytes = frame::encode(&carrier);
-            l.write.write_all(&bytes).and_then(|_| l.write.flush()).is_ok()
+            l.out.push(frame::encode(&carrier))
         }
     }
 }
@@ -1599,5 +1608,214 @@ mod transport_fault_tests {
             "an oversize frame was not reported as a protocol error: {inner_msg}"
         );
         assert!(wait_gone(&inner), "the node kept a session after an oversize frame");
+    }
+}
+
+#[cfg(test)]
+mod sendlock_tests {
+    //! D26: a send must never hold the link's mutex across a blocking write.
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc::Receiver;
+    use std::time::Instant;
+
+    fn inner(label: &str) -> Arc<Inner> {
+        Arc::new(Inner {
+            config: Config {
+                label: label.into(),
+                mesh: "m".into(),
+                root_public: vec![],
+                cert: Value::Null,
+                id_private: [0u8; 32],
+            },
+            tun: load_tunables(),
+            links: Mutex::new(HashMap::new()),
+            listeners: Mutex::new(Vec::new()),
+            ack_listeners: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+            table: Mutex::new(routing::Table::new(label)),
+            dedup: Mutex::new(routing::Dedup::new(4096)),
+            reassembler: Mutex::new(chunk::Reassembler::new()),
+            keylog_mu: Mutex::new(()),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    fn transport() -> Transport {
+        Transport::new(&crate::handshake::Session {
+            send_key: vec![0u8; 32],
+            receive_key: vec![0u8; 32],
+            peer_cert: json!({"label": "peer"}),
+            h: [0u8; 32],
+        })
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn listen(i: &Arc<Inner>) -> Receiver<Value> {
+        let (tx, rx) = channel();
+        i.listeners.lock().unwrap().push(tx);
+        rx
+    }
+
+    // Two nodes flood each other at once. The send used to hold the link's
+    // mutex across write_all, and the read loop needs that mutex to open a frame
+    // and, through handle_inner, to send the ack the peer waits for -- so once
+    // both sockets' buffers filled, each side's reader waited on its own blocked
+    // writer and neither ever drained the other. The volume is chosen to fill
+    // loopback buffers many times over. The oracle is the payloads: every one
+    // each side sent arrives at the other, inside a deadline the old code never
+    // met. Not proven: anything about memory (the outbox is unbounded by design,
+    // as JS's and Python's socket buffers always were).
+    #[test]
+    fn both_ends_sending_at_once_do_not_wedge_the_link() {
+        const COUNT: usize = 1500;
+        let pad = "x".repeat(8000);
+        let (ia, ib) = (inner("a"), inner("b"));
+        let (rx_a, rx_b) = (listen(&ia), listen(&ib));
+        let (ca, cb) = pair();
+        let (ra, rb) = (BufReader::new(ca.try_clone().unwrap()), BufReader::new(cb.try_clone().unwrap()));
+        assert!(register(&ia, "b", ca, ra, transport(), true, ""));
+        assert!(register(&ib, "a", cb, rb, transport(), false, ""));
+        let (na, nb) = (Node { inner: ia.clone(), port: 0 }, Node { inner: ib.clone(), port: 0 });
+
+        let (done_tx, done_rx) = channel();
+        for (node, to) in [(na, "b"), (nb, "a")] {
+            let pad = pad.clone();
+            let done = done_tx.clone();
+            thread::spawn(move || {
+                for i in 0..COUNT {
+                    node.send_mid(to, json!({"i": i, "pad": pad}));
+                }
+                let _ = done.send(to.to_string());
+            });
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let (mut senders, mut at_a, mut at_b) = (0, 0, 0);
+        while senders < 2 || at_a < COUNT || at_b < COUNT {
+            assert!(
+                Instant::now() < deadline,
+                "link wedged: {senders} of 2 senders finished; a received {at_a} of {COUNT}, b received {at_b} of {COUNT}"
+            );
+            while done_rx.try_recv().is_ok() {
+                senders += 1;
+            }
+            while rx_a.try_recv().is_ok() {
+                at_a += 1;
+            }
+            while rx_b.try_recv().is_ok() {
+                at_b += 1;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Nothing was queued for retry: every segment went straight to the link.
+        assert!(ia.pending.lock().unwrap().values().all(|q| q.is_empty()));
+        assert!(ib.pending.lock().unwrap().values().all(|q| q.is_empty()));
+    }
+
+    // A deliberate close delivers what is already queued -- the bye above all --
+    // before the socket goes, in order, and then closes it. The peer reads
+    // nothing until after the close was requested, and enough is sent first to
+    // back the socket up, so frames are provably still queued at that moment
+    // (asserted: a loopback buffer otherwise swallows them all and a writer that
+    // quit on close would pass).
+    #[test]
+    fn close_delivers_what_is_queued_first() {
+        let i = inner("self");
+        let (near, far) = pair();
+        let r = BufReader::new(near.try_clone().unwrap());
+        register(&i, "peer", near, r, transport(), true, "");
+        let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
+        let big = "y".repeat(30_000); // sealed and base64d, still under the 64 KiB frame cap
+        const QUEUED: i64 = 200;
+        for t in 0..QUEUED {
+            assert!(send_to_link(&i, "peer", &json!({"type": "probe", "token": t, "pad": big})), "frame {t} refused before any close");
+        }
+        send_to_link(&i, "peer", &message::bye(Some("shutdown")));
+        thread::sleep(Duration::from_millis(200));
+        let backlog = link.lock().unwrap().out.queued();
+        assert!(backlog > 1, "nothing was still queued at close ({backlog}); the test proves nothing");
+        deregister(&i, "peer", &link);
+        assert!(!send_to_link(&i, "peer", &message::probe(-1)), "a send after deregister was accepted");
+        // A sender that looked the link up before deregister removed it reaches
+        // the outbox itself and must hear that the frame will never be written.
+        assert!(!link.lock().unwrap().out.push(b"late\n".to_vec()), "the outbox accepted a frame after close");
+
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut rd = BufReader::new(far);
+        let mut open = transport();
+        for n in 0..=QUEUED {
+            let raw = read_line(&mut rd, frame::TRANSPORT_CAP).unwrap_or_else(|_| panic!("frame {n} of {} never arrived", QUEUED + 1));
+            let carrier: Value = serde_json::from_slice(&raw).unwrap();
+            let msg = open.open(&carrier).unwrap();
+            if n < QUEUED {
+                assert_eq!(msg["token"], json!(n), "frame {n} out of order");
+            } else {
+                assert_eq!((msg["type"].as_str(), msg["reason"].as_str()), (Some("bye"), Some("shutdown")));
+            }
+        }
+        let mut b = [0u8; 1];
+        assert_eq!(rd.read(&mut b).unwrap(), 0, "socket was not closed after the flush");
+    }
+
+    // Once closed, a link stops reading even while its flush is still running:
+    // a frame the peer sends after the close is never delivered, as with the old
+    // immediate close. Staged with a backlog the peer never reads, so the flush
+    // is provably still running when that frame arrives.
+    #[test]
+    fn a_closed_link_stops_reading_during_its_flush() {
+        let i = inner("self");
+        let got = listen(&i);
+        let (near, mut far) = pair();
+        let r = BufReader::new(near.try_clone().unwrap());
+        register(&i, "peer", near, r, transport(), true, "");
+        let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
+        let big = "y".repeat(30_000);
+        for t in 0..200 {
+            send_to_link(&i, "peer", &json!({"type": "probe", "token": t, "pad": big}));
+        }
+        thread::sleep(Duration::from_millis(200));
+        deregister(&i, "peer", &link);
+        assert!(!link.lock().unwrap().out.finished(), "the flush ended early; the test proves nothing");
+
+        let mut seal = transport();
+        let late = message::data("dddddddddddddddddddddddddddddddd", "peer", "self", 8, json!({"late": true}));
+        let _ = far.write_all(&frame::encode(&seal.seal(&late)));
+        let delivered = got.recv_timeout(Duration::from_millis(1500));
+        assert!(delivered.is_err(), "a frame sent after close was delivered: {:?}", delivered);
+    }
+
+    // The flush is bounded: a peer that never reads cannot keep a closed link's
+    // socket open (and its writer thread alive) past FLUSH_DEADLINE.
+    #[test]
+    fn close_gives_up_on_a_peer_that_never_reads() {
+        let i = inner("self");
+        let (near, _far) = pair();
+        let r = BufReader::new(near.try_clone().unwrap());
+        register(&i, "peer", near, r, transport(), true, "");
+        let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
+        // Far more than any socket buffer holds, so the writer is stuck in write_all.
+        let big = "y".repeat(30_000);
+        for _ in 0..200 {
+            send_to_link(&i, "peer", &message::data("cccccccccccccccccccccccccccccccc", "self", "peer", 8, json!(big)));
+        }
+        let start = Instant::now();
+        deregister(&i, "peer", &link);
+        let limit = crate::outbox::FLUSH_DEADLINE + Duration::from_secs(3);
+        while !link.lock().unwrap().out.finished() {
+            assert!(start.elapsed() < limit, "writer still alive {:?} after close", start.elapsed());
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            start.elapsed() >= crate::outbox::FLUSH_DEADLINE - Duration::from_millis(500),
+            "gave up after {:?}, before the deadline",
+            start.elapsed()
+        );
     }
 }

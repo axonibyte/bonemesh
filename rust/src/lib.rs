@@ -7,5 +7,6 @@ pub mod handshake;
 pub mod keyschedule;
 pub mod message;
 pub mod node;
+mod outbox;
 pub mod routing;
 pub mod transport;

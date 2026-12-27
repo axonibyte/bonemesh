@@ -482,10 +482,10 @@ public final class Node {
       // This new link lost the tiebreak; drop it and keep the existing one. Its
       // close() is identity-guarded (it was never in the map), so it cannot
       // withdraw the surviving link's routes.
-      link.close();
+      link.destroy();
       return false;
     }
-    if(toClose != null) toClose.close();
+    if(toClose != null) toClose.destroy();
     // A fresh neighbor starts with an optimistic small latency until probes
     // refine it; that is enough for it to be a routable next hop.
     routing.observeNeighbor(peer, 1);
@@ -701,7 +701,9 @@ public final class Node {
     private final Socket socket;
     private final TransportSession session;
     private final InputStream in;
-    private final OutputStream out;
+    // The only path to the socket's output for sealed frames (D26): a push never
+    // blocks, so a peer that stops reading cannot stall this link's reader.
+    private final Outbox outbox;
     // Whether this node dialed the connection this link runs over (protocol.md
     // §3: the simultaneous-dial tiebreak needs to know who initiated each
     // competing session).
@@ -733,7 +735,7 @@ public final class Node {
       this.socket = socket;
       this.session = session;
       this.in = socket.getInputStream();
-      this.out = socket.getOutputStream();
+      this.outbox = new Outbox(socket, socket.getOutputStream(), "bonemesh-writer-" + peer);
       this.initiator = initiator;
       this.th = th;
       long now = System.currentTimeMillis();
@@ -745,11 +747,14 @@ public final class Node {
     // Seals and writes an inner message. Returns true if it was written; on a
     // write failure the link is closed and false is returned (F2 needs to know
     // whether the frame was handed off).
+    //
+    // Seals under this link's monitor, so wire order is seal order, and queues
+    // the frame rather than writing it here: a write that blocks on a peer that
+    // has stopped reading must never hold the monitor the reader needs (D26).
     synchronized boolean send(JSONObject inner) {
       try {
         if("data".equals(inner.optString("type", ""))) lastDataMillis = System.currentTimeMillis();
-        FrameCodec.writeFrame(out, session.seal(inner), FrameCodec.TRANSPORT_CAP);
-        return true;
+        return outbox.push(FrameCodec.encodeFrame(session.seal(inner), FrameCodec.TRANSPORT_CAP));
       } catch(Exception e) {
         close();
         return false;
@@ -760,6 +765,7 @@ public final class Node {
       try {
         while(running && !socket.isClosed()) {
           JSONObject carrier = FrameCodec.readFrame(in, FrameCodec.TRANSPORT_CAP);
+          if(outbox.isClosing()) return; // closed while the flush runs: handle nothing more (D26)
           JSONObject inner = session.open(carrier);
           lastInboundMillis = System.currentTimeMillis();
           String t = inner.optString("type", "");
@@ -881,7 +887,7 @@ public final class Node {
     private void writeRekey(String mid, int phase, byte[] body) throws Exception {
       JSONObject m = new JSONObject().put("type", "rekey").put("mid", mid).put("phase", phase);
       if(body != null) m.put("body", B64ENC.encodeToString(body));
-      FrameCodec.writeFrame(out, session.seal(m), FrameCodec.TRANSPORT_CAP);
+      outbox.push(FrameCodec.encodeFrame(session.seal(m), FrameCodec.TRANSPORT_CAP));
     }
 
     // Test-only: the current completed-rekey count.
@@ -904,7 +910,20 @@ public final class Node {
         wasCurrent = links.remove(key(peer), this);
       }
       if(wasCurrent) routing.removeNeighbor(peer);
-      closeQuietly(socket);
+      // Deliver whatever is already queued (a bye, most often) before closing.
+      outbox.closeAfterFlush();
+    }
+
+    // Closes the socket now, discarding anything queued: for a link that lost a
+    // dial tiebreak or was displaced, where there is nothing to deliver.
+    void destroy() {
+      outbox.destroy();
+      close();
+    }
+
+    // Test seam: the link's outbox.
+    Outbox outbox() {
+      return outbox;
     }
   }
 }
