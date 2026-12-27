@@ -56,6 +56,21 @@ defmodule Bonemesh.SendLockTest do
     node
   end
 
+  # The close tests back several MB up behind a peer that never reads, which is
+  # what a deliberate close must flush (or give up on). With the send mark (D27)
+  # most of those sends would be refused before reaching the queue, so these
+  # nodes run with the mark off -- 3.3.3's behaviour, which is what the close
+  # path still has to handle when BONEMESH_SEND_HWM_BYTES=0.
+  defp start_node_unmarked(ctx, label) do
+    System.put_env("BONEMESH_SEND_HWM_BYTES", "0")
+
+    try do
+      start_node(ctx, label)
+    after
+      System.delete_env("BONEMESH_SEND_HWM_BYTES")
+    end
+  end
+
   defp wait_until(f, ms) do
     deadline = System.monotonic_time(:millisecond) + ms
     do_wait(f, deadline)
@@ -115,13 +130,24 @@ defmodule Bonemesh.SendLockTest do
     end
   end
 
+  defp send_until_taken(node, to, payload) do
+    unless Node.send(node, to, payload) do
+      Process.sleep(5)
+      send_until_taken(node, to, payload)
+    end
+  end
+
   # Two nodes flood each other at once; every payload each side sent must
   # arrive at the other, inside a deadline the old code never met.
   test "both ends sending at once do not wedge the link", ctx do
     count = 1500
     pad = String.duplicate("x", 8000)
+    # A refused send is retried below, as a caller does (D27); the node's own
+    # retry queue is off so each payload is delivered exactly once.
+    System.put_env("BONEMESH_RETRY_MAX_MS", "0")
     alpha = start_node(ctx, "alpha")
     beta = start_node(ctx, "beta")
+    System.delete_env("BONEMESH_RETRY_MAX_MS")
     me = self()
 
     got_a =
@@ -151,7 +177,9 @@ defmodule Bonemesh.SendLockTest do
 
     for {from, to} <- [{alpha, "beta"}, {beta, "alpha"}] do
       spawn(fn ->
-        for i <- 1..count, do: Node.send(from, to, %{"i" => i, "pad" => pad})
+        # Over the send mark (D27) a send is refused rather than made to wait;
+        # a caller backs off and sends again.
+        for i <- 1..count, do: send_until_taken(from, to, %{"i" => i, "pad" => pad})
         Kernel.send(me, {:sent, to})
       end)
     end
@@ -177,7 +205,7 @@ defmodule Bonemesh.SendLockTest do
   # enough is sent first to back the socket up, so frames are provably still in
   # the writer's queue at that moment.
   test "a close delivers what is queued first", ctx do
-    node = start_node(ctx, "self")
+    node = start_node_unmarked(ctx, "self")
     {sock, session} = handshake(ctx, node, "peer")
     w = writer_of(node, "peer")
     pad = String.duplicate("y", 20_000)
@@ -220,7 +248,7 @@ defmodule Bonemesh.SendLockTest do
   # The flush is bounded: a peer that never reads cannot keep a closed link's
   # socket open (and its writer alive) past the deadline.
   test "a close gives up on a peer that never reads", ctx do
-    node = start_node(ctx, "self")
+    node = start_node_unmarked(ctx, "self")
     {_sock, _session} = handshake(ctx, node, "peer")
     w = writer_of(node, "peer")
     ref = Process.monitor(w)

@@ -79,6 +79,10 @@ test('a deliberate close delivers what was already queued, rather than discardin
   const beta = await Node.start(config(root, 'beta'), 0);
   const alpha = await Node.start(config(root, 'alpha'), 0);
   t.after(() => { alpha.kill(); beta.kill(); });
+  // The staging below needs a backlog four times the default send mark (D27),
+  // which would refuse the sends that build it. The mark is not what this test
+  // is about -- send-mark.test.js carries it -- so it is off for alpha only.
+  alpha.tun.sendHwmBytes = 0;
 
   const got = [];
   beta.onMessage((m) => got.push(m));
@@ -127,6 +131,10 @@ test('the flush does not let a peer that never reads hold the socket open', asyn
   const beta = await Node.start(config(root, 'beta'), 0);
   const alpha = await Node.start(config(root, 'alpha'), 0);
   t.after(() => { alpha.kill(); beta.kill(); });
+  // The staging below needs a backlog four times the default send mark (D27),
+  // which would refuse the sends that build it. The mark is not what this test
+  // is about -- send-mark.test.js carries it -- so it is off for alpha only.
+  alpha.tun.sendHwmBytes = 0;
 
   await alpha.connect('127.0.0.1', beta.port());
   await waitFor(() => alpha.links.has('beta') && beta.links.has('alpha'));

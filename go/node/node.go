@@ -223,6 +223,18 @@ func (n *Node) Send(to string, payload any) bool {
 // routable now (or the first-hop write fails) the message is queued for bounded
 // retry (F2) when retry is enabled; the boolean reports whether it was handed to
 // a next hop this instant, unchanged from before.
+//
+// The send mark (D27, protocol.md §0 BONEMESH_SEND_HWM_BYTES) is decided once
+// per MESSAGE, before any segment is sealed: while the next hop's link already
+// holds the mark's worth of unwritten bytes, none of the message goes to it --
+// the whole message waits in the retry queue instead, or, if the queue has no
+// room for all of it, nothing is queued -- and the boolean is false. A send
+// never waits (a caller's event loop must not stall on it), and a message is
+// never split across the mark. Below the mark the whole message goes, so the
+// link can run over the mark by at most one message. Relayed data is held to
+// the mark too (handleData, nak "congested"); the node's own control frames
+// (acks, naks, echoes, routing, rekey, bye) bypass it, so the read side never
+// waits and D26 cannot return.
 func (n *Node) SendM(to string, payload any) (string, bool) {
 	mid := message.NewMID()
 	segments, err := message.Split(mid, n.cfg.Label, to, message.DefaultTTL, payload)
@@ -230,36 +242,80 @@ func (n *Node) SendM(to string, payload any) (string, bool) {
 		return mid, false // over a §0 bound: no conforming destination would accept it
 	}
 	nh, hasRoute := n.table.NextHop(to)
-	all := true
+	if !hasRoute || n.overMark(nh) {
+		n.enqueueRetryAll(to, segments)
+		return mid, false
+	}
+	// A link that dies part-way through still takes the rest as one unit:
+	// every segment that did not go is queued together, or none is (D27).
+	var failed []map[string]any
 	for _, msg := range segments {
-		if !hasRoute || !n.sendToLink(nh, msg) {
-			n.enqueueRetry(msg)
-			all = false
+		if !n.sendToLink(nh, msg) {
+			failed = append(failed, msg)
 		}
 	}
-	return mid, all
+	if len(failed) > 0 {
+		n.enqueueRetryAll(to, failed)
+		return mid, false
+	}
+	return mid, true
 }
 
-// enqueueRetry queues an origin data message for later retry, bounded to 64 per
-// destination. A no-op when retry is disabled (retryMaxMS == 0).
-func (n *Node) enqueueRetry(inner map[string]any) {
-	if n.tun.retryMaxMS <= 0 {
+// overMark reports whether the link to label holds the send mark's worth of
+// unwritten bytes (D27). No mark (0) and no link are both "not over".
+func (n *Node) overMark(label string) bool {
+	if n.tun.sendHWM <= 0 {
+		return false
+	}
+	n.mu.Lock()
+	lk := n.links[lower(label)]
+	n.mu.Unlock()
+	return lk != nil && lk.out.queuedBytes() >= n.tun.sendHWM
+}
+
+// enqueueRetryAll queues every segment of one message for retry, or none of
+// them: a message the queue cannot hold whole is refused at the door rather
+// than kept in part, which the receiver could not tell from one still
+// arriving (D27). A refusal is not silent: the origin's ack listener gets a
+// synthesized nak{reason:"queue-full"} (never on the wire), as it gets
+// "expired" when a queued message runs out of lifetime.
+func (n *Node) enqueueRetryAll(to string, segments []map[string]any) {
+	if n.tun.retryMaxMS <= 0 || len(segments) == 0 {
 		return
 	}
-	to, _ := inner["to"].(string)
 	now := nowMillis()
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	q := n.pending[lower(to)]
-	if len(q) >= 64 {
-		return // bounded: one unreachable destination cannot grow without limit
+	if len(q)+len(segments) > retryQueueMax {
+		n.mu.Unlock()
+		mid, _ := segments[0]["mid"].(string)
+		n.deliverAck(map[string]any{
+			"type": "nak", "mid": mid, "hop": n.cfg.Label,
+			"reason": "queue-full", "to": n.cfg.Label, "from": n.cfg.Label,
+			"ttl": message.DefaultTTL,
+		})
+		return
 	}
-	n.pending[lower(to)] = append(q, &pendingSend{
-		inner:      inner,
-		enqueuedAt: now,
-		nextAt:     now + n.tun.retryBaseMS,
-		delay:      n.tun.retryBaseMS,
-	})
+	for _, msg := range segments {
+		q = append(q, &pendingSend{
+			inner:      msg,
+			enqueuedAt: now,
+			nextAt:     now + n.tun.retryBaseMS,
+			delay:      n.tun.retryBaseMS,
+		})
+	}
+	n.pending[lower(to)] = q
+	n.mu.Unlock()
+}
+
+// retryQueueMax bounds the retry queue per destination, in segments.
+const retryQueueMax = 64
+
+// enqueueRetry queues one origin data message (a single segment) for retry,
+// under the same all-or-nothing rule as enqueueRetryAll.
+func (n *Node) enqueueRetry(inner map[string]any) {
+	to, _ := inner["to"].(string)
+	n.enqueueRetryAll(to, []map[string]any{inner})
 }
 
 // drainRetries re-attempts due pending sends once per heartbeat: a landed
@@ -285,7 +341,9 @@ func (n *Node) drainRetries(now int64) {
 	for _, d := range dues {
 		to, _ := d.p.inner["to"].(string)
 		delivered := false
-		if nh, ok := n.table.NextHop(to); ok {
+		// A retry is a caller's send too, so it waits while its link is over
+		// the mark (D27) rather than adding to the backlog it is waiting on.
+		if nh, ok := n.table.NextHop(to); ok && !n.overMark(nh) {
 			delivered = n.sendToLink(nh, d.p.inner)
 		}
 		expired := now-d.p.enqueuedAt > n.tun.retryMaxMS
@@ -630,6 +688,14 @@ func (n *Node) handleData(msg map[string]any) {
 		fwd[k] = v
 	}
 	fwd["ttl"] = ttl
+	if n.overMark(nh) {
+		// Relayed data is held to the same send mark as the origin's (D27):
+		// without it the bound held at the sender and not one hop on. The
+		// segment is dropped here and the origin told which onward link is
+		// backed up; the receiver sweeps the partial (chunk timeout).
+		n.emitNakHop(mid, from, nh, "congested")
+		return
+	}
 	if !n.sendToLink(nh, fwd) {
 		// The next-hop link died between routing and writing; name it as the
 		// failing hop so the origin learns which hop broke (F2/D4).

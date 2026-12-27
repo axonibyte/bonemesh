@@ -11,11 +11,13 @@ The second test is this port's share of the fix: a close used to flush with no
 limit, so a peer that never reads could hold the socket open indefinitely. It
 is now aborted after FLUSH_DEADLINE_S, the bound every port's close has.
 
-What these tests do NOT prove: anything about memory -- the write buffer is
-unbounded, as it always was.
+What these tests do NOT prove: anything about memory. Since 3.3.4 an app send
+is refused while its link is over the send mark (D27); test_send_mark.py
+carries that bound.
 """
 
 import asyncio
+import dataclasses
 import socket
 import time
 
@@ -31,6 +33,10 @@ def test_both_ends_sending_at_once_do_not_wedge_the_link(run_async, spawn, issue
     async def body():
         alpha = await spawn(issue("alpha"))
         beta = await spawn(issue("beta"))
+        # A refused send is resent below, as a caller does (D27); the nodes' own
+        # retry queues are off so each payload is delivered exactly once.
+        for n in (alpha, beta):
+            n.tun = dataclasses.replace(n.tun, retry_max_ms=0)
         at_alpha: list = []
         at_beta: list = []
         alpha.on_message(at_alpha.append)
@@ -40,7 +46,10 @@ def test_both_ends_sending_at_once_do_not_wedge_the_link(run_async, spawn, issue
 
         async def flood(node, to):
             for i in range(count):
-                node.send(to, {"i": i, "pad": pad})
+                # Over the send mark (D27) a send is refused rather than made to
+                # wait; a caller backs off and sends again.
+                while not node.send(to, {"i": i, "pad": pad}):
+                    await asyncio.sleep(0.005)
                 if i % 50 == 0:
                     await asyncio.sleep(0)  # let the readers run, as real callers do
 

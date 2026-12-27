@@ -82,6 +82,10 @@ public final class OutboxTest {
     String pad = "x".repeat(8000);
     AtomicInteger atA = new AtomicInteger();
     AtomicInteger atB = new AtomicInteger();
+    // A refused send is retried below, as a caller does (D27); the nodes' own
+    // retry queues are off so each payload is delivered exactly once.
+    a.useTunablesForTest(Tunables.forTestHwm(0L, 1L << 20));
+    b.useTunablesForTest(Tunables.forTestHwm(0L, 1L << 20));
     a.addDataListener(p -> atA.incrementAndGet());
     b.addDataListener(p -> atB.incrementAndGet());
     a.connect("127.0.0.1", b.port());
@@ -93,7 +97,16 @@ public final class OutboxTest {
       Node from = (Node) pair[0];
       String to = (String) pair[1];
       Thread t = new Thread(() -> {
-        for(int i = 0; i < count; i++) from.send(to, new JSONObject().put("i", i).put("pad", pad));
+        for(int i = 0; i < count; i++)
+          // Over the send mark (D27) a send is refused rather than made to wait;
+          // a caller backs off and sends again.
+          while(!from.send(to, new JSONObject().put("i", i).put("pad", pad))) {
+            try {
+              Thread.sleep(5);
+            } catch(InterruptedException e) {
+              return;
+            }
+          }
         senders.incrementAndGet();
       });
       t.setDaemon(true);

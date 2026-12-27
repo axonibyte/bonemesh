@@ -121,8 +121,13 @@ func TestTunablesEnvAndDefaults(t *testing.T) {
 	}
 	if tun.idleMS != 0 || tun.retryBaseMS != 500 || tun.retryCapMS != 30000 ||
 		tun.retryMaxMS != 60000 || tun.rekeyMS != 3600000 ||
-		tun.rekeyFrames != 65536 || tun.rekeyTimeoutMS != 10000 {
+		tun.rekeyFrames != 65536 || tun.rekeyTimeoutMS != 10000 ||
+		tun.sendHWM != 1048576 {
 		t.Fatalf("defaults wrong: %+v", tun)
+	}
+	t.Setenv("BONEMESH_SEND_HWM_BYTES", "4096")
+	if loadTunables().sendHWM != 4096 {
+		t.Fatal("BONEMESH_SEND_HWM_BYTES override ignored")
 	}
 	t.Setenv("BONEMESH_PROBE_TIMEOUT_MS", "garbage")
 	if loadTunables().probeTimeoutMS != 15000 {

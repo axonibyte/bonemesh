@@ -95,7 +95,7 @@ defmodule Bonemesh.NodeFeaturesTest do
 
     p1 = fake_link()
     inject_link(node, "zzz", %{pid: p1, initiator: true, established_at: now, last_inbound: now, last_data: now}, true)
-    GenServer.cast(node, {:link_up, "zzz", fake_link()})
+    GenServer.cast(node, {:link_up, "zzz", fake_link(), :atomics.new(1, signed: true)})
     st = :sys.get_state(node)
     assert st.links["zzz"].pid == p1, "self<peer: must keep the self-initiated link"
     assert st.links["zzz"].initiator == true
@@ -103,7 +103,7 @@ defmodule Bonemesh.NodeFeaturesTest do
     p3 = fake_link()
     inject_link(node, "aaa", %{pid: p3, initiator: true, established_at: now, last_inbound: now, last_data: now}, true)
     p4 = fake_link()
-    GenServer.cast(node, {:link_up, "aaa", p4})
+    GenServer.cast(node, {:link_up, "aaa", p4, :atomics.new(1, signed: true)})
     st = :sys.get_state(node)
     assert st.links["aaa"].pid == p4, "self>peer: must keep the peer-initiated (accepted) link"
     assert st.links["aaa"].initiator == false

@@ -279,7 +279,11 @@ class Node:
                     keep.append(p)
                     continue
                 nh = self.table.next_hop(p["inner"]["to"])
-                delivered = self._send_to_link(nh, p["inner"]) if nh else False
+                # A retry is a caller's send too, so it waits while its link is
+                # over the mark (D27) rather than adding to the backlog it is
+                # waiting on.
+                delivered = (self._send_to_link(nh, p["inner"])
+                             if nh and not self._over_mark(nh) else False)
                 if delivered:
                     continue
                 if now - p["enqueued_at"] > self.tun.retry_max_ms:
@@ -298,19 +302,52 @@ class Node:
                 del self.pending[dest]
 
     def _enqueue_retry(self, inner: dict) -> None:
-        """Queue an origin data message for retry, bounded per destination.
+        """Queue one origin data message (a single segment) for retry, under the
+        same all-or-nothing rule as ``_enqueue_retry_all``."""
+        self._enqueue_retry_all(str(inner["to"]), [inner])
 
-        A no-op when retry is disabled (``retry_max_ms == 0``).
+    def _enqueue_retry_all(self, to: str, segments: list) -> None:
+        """Queue every segment of one message for retry, or none of them (D27).
+
+        A message the queue cannot hold whole is refused at the door rather than
+        kept in part, which the receiver could not tell from one still arriving;
+        the bound (RETRY_QUEUE_MAX per destination) counts segments. A refusal
+        is not silent: the origin's ack listeners get a synthesized
+        ``nak{reason:"queue-full"}`` (never on the wire), as they get
+        ``"expired"`` when a queued message runs out of lifetime. A no-op when
+        retry is disabled (``retry_max_ms == 0``).
         """
-        if self.tun.retry_max_ms <= 0:
+        if self.tun.retry_max_ms <= 0 or not segments:
             return
-        dest = str(inner["to"]).lower()
-        q = self.pending.setdefault(dest, [])
-        if len(q) >= RETRY_QUEUE_MAX:
+        dest = to.lower()
+        q = self.pending.get(dest, [])
+        if len(q) + len(segments) > RETRY_QUEUE_MAX:
+            self._emit_to_ack_listeners({
+                "type": "nak", "mid": segments[0]["mid"], "hop": self.cfg.label,
+                "reason": "queue-full", "to": self.cfg.label, "from": self.cfg.label,
+                "ttl": message.DEFAULT_TTL,
+            })
             return
         now = _now_ms()
-        q.append({"inner": inner, "enqueued_at": now,
-                  "next_at": now + self.tun.retry_base_ms, "delay": self.tun.retry_base_ms})
+        for inner in segments:
+            q.append({"inner": inner, "enqueued_at": now,
+                      "next_at": now + self.tun.retry_base_ms, "delay": self.tun.retry_base_ms})
+        self.pending[dest] = q
+
+    @staticmethod
+    def _unwritten(link: _Link) -> int:
+        """Bytes handed to this link and not yet written to its socket: what the
+        send mark (BONEMESH_SEND_HWM_BYTES) is measured against. The asyncio
+        transport's own buffer is that count."""
+        return link.writer.transport.get_write_buffer_size()
+
+    def _over_mark(self, label: str) -> bool:
+        """Whether the link to ``label`` holds the send mark's worth of unwritten
+        bytes (D27). No mark (0) and no link are both "not over"."""
+        if self.tun.send_hwm_bytes <= 0:
+            return False
+        link = self.links.get(label.lower())
+        return link is not None and self._unwritten(link) >= self.tun.send_hwm_bytes
 
     # --- public API --------------------------------------------------------
 
@@ -412,12 +449,23 @@ class Node:
             # a message that cannot arrive.
             return mid, False
         nh = self.table.next_hop(to)
-        ok = True
-        for msg in segments:
-            if not nh or not self._send_to_link(nh, msg):
-                self._enqueue_retry(msg)  # F2: retry when a route or link appears
-                ok = False
-        return mid, ok
+        # The send mark (D27, protocol.md §7) is decided once per MESSAGE, before
+        # any segment goes: while the next hop's link holds the mark's worth of
+        # unwritten bytes, none of the message goes to it -- the whole message
+        # waits in the retry queue instead (or nothing does, if the queue cannot
+        # hold all of it) and the result is False. A send never waits, and a
+        # message is never split across the mark: below it the whole message
+        # goes, so a link runs over the mark by at most one message.
+        if not nh or self._over_mark(nh):
+            self._enqueue_retry_all(to, segments)  # F2: retry when a route or link appears
+            return mid, False
+        # A link that dies part-way through still takes the rest as one unit:
+        # every segment that did not go is queued together, or none is (D27).
+        failed = [msg for msg in segments if not self._send_to_link(nh, msg)]
+        if failed:
+            self._enqueue_retry_all(to, failed)
+            return mid, False
+        return mid, True
 
     # --- wire --------------------------------------------------------------
 
@@ -684,6 +732,13 @@ class Node:
             return
         onward = dict(msg)
         onward["ttl"] = ttl
+        if self._over_mark(nh):
+            # Relayed data is held to the same send mark as the origin's (D27):
+            # without it the bound held at the sender and not one hop on. The
+            # segment is dropped here and the origin told which onward link is
+            # backed up; the receiver sweeps the partial (chunk timeout).
+            self._emit_nak_hop(msg.get("mid"), frm, nh, "congested")
+            return
         if not self._send_to_link(nh, onward):
             # The next-hop link died between routing and writing; name it so the
             # origin learns which hop broke (F2/D4).

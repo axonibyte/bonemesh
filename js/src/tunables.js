@@ -25,5 +25,8 @@ export function loadTunables() {
     rekeyFrames: envInt('BONEMESH_REKEY_FRAMES', 65536),
     rekeyTimeoutMs: envInt('BONEMESH_REKEY_TIMEOUT_MS', 10000),
     keylogPath: process.env.BONEMESH_KEYLOG ?? '',
+    // D27 (protocol.md §7): an app send is refused, whole, while its next hop's
+    // link holds this many unwritten bytes; 0 = no mark.
+    sendHwmBytes: envInt('BONEMESH_SEND_HWM_BYTES', 1048576),
   };
 }

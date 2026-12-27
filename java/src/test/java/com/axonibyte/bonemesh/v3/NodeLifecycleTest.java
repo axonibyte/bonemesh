@@ -284,8 +284,15 @@ public final class NodeLifecycleTest {
     assertTrue(t.probeTimeoutMillis == 15000L && t.idleMillis == 0L
         && t.retryBaseMillis == 500L && t.retryCapMillis == 30000L
         && t.retryMaxMillis == 60000L && t.rekeyMillis == 3600000L
-        && t.rekeyFrames == 65536L && t.rekeyTimeoutMillis == 10000L,
+        && t.rekeyFrames == 65536L && t.rekeyTimeoutMillis == 10000L
+        && t.sendHwmBytes == 1048576L,
         "tunable defaults must match the pinned wire-neutral values");
+    // The send mark (D27) is read through a lookup, so its override is
+    // checkable here without a process environment.
+    assertTrue(Tunables.sendHwmFrom(n -> "BONEMESH_SEND_HWM_BYTES".equals(n) ? "4096" : null) == 4096L,
+        "BONEMESH_SEND_HWM_BYTES override ignored");
+    assertTrue(Tunables.sendHwmFrom(n -> "BONEMESH_SEND_HWM_BYTES".equals(n) ? "4k" : null) == 1048576L,
+        "an unparseable mark did not fall back to the default");
   }
 
   private static final String MID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; // 32 hex

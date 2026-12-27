@@ -38,6 +38,9 @@ func TestBothEndsSendingAtOnceDoNotWedgeTheLink(t *testing.T) {
 		n.table = routing.NewTable(label)
 		n.dedup = routing.NewDedup(4096)
 		n.reassembler = message.NewReassembler()
+		// A refused send is retried below, as a caller does (D27); the node's
+		// own retry queue is off so each payload is delivered exactly once.
+		n.tun.retryMaxMS = 0
 		got := make(chan map[string]any, count) // room for all: delivery never drops
 		n.listeners = append(n.listeners, got)
 		return n, got
@@ -53,8 +56,10 @@ func TestBothEndsSendingAtOnceDoNotWedgeTheLink(t *testing.T) {
 	sent := make(chan string, 2)
 	send := func(from *Node, to string) {
 		for i := 0; i < count; i++ {
-			if !from.Send(to, map[string]any{"i": i, "pad": payload}) {
-				t.Errorf("%s: send %d to %s was not handed to the link", from.cfg.Label, i, to)
+			// Over the send mark (D27) a send is refused rather than made to
+			// wait; a caller backs off and sends again.
+			for !from.Send(to, map[string]any{"i": i, "pad": payload}) {
+				time.Sleep(5 * time.Millisecond)
 			}
 		}
 		sent <- from.cfg.Label

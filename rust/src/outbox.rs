@@ -9,7 +9,9 @@
 //! here, which never blocks, so wire order is still seal order; only this
 //! thread touches the socket's write side, and reading never waits for writing.
 //! This is how the JS and Python ports have always behaved -- their socket
-//! writes buffer rather than block -- and, like theirs, the queue is unbounded.
+//! writes buffer rather than block. The queue itself is unbounded; what bounds
+//! it is the send mark (D27, protocol.md §7), which refuses a caller's next
+//! message while `queued_bytes` is at or over BONEMESH_SEND_HWM_BYTES.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -25,12 +27,29 @@ pub(crate) const FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct State {
     q: VecDeque<Vec<u8>>,
+    /// Bytes pushed and not yet written, the frame being written included.
+    queued: i64,
     /// No further pushes; close once drained.
     closing: bool,
     /// The writer has stopped; nothing more will be written.
     dead: bool,
     /// The writer thread has exited.
     finished: bool,
+    /// Test hook: the writer does nothing at all -- writes nothing, and does
+    /// not react to a close -- so every push stays counted and the socket stays
+    /// open. A stuck peer, without filling a kernel buffer to make one.
+    #[cfg(test)]
+    held: bool,
+}
+
+#[cfg(test)]
+fn held(st: &State) -> bool {
+    st.held
+}
+
+#[cfg(not(test))]
+fn held(_: &State) -> bool {
+    false
 }
 
 pub(crate) struct Outbox {
@@ -64,6 +83,7 @@ impl Outbox {
         if st.closing || st.dead {
             return false;
         }
+        st.queued += bytes.len() as i64;
         st.q.push_back(bytes);
         cv.notify_all();
         true
@@ -121,15 +141,35 @@ impl Outbox {
             let mut st = m.lock().unwrap();
             st.dead = true;
             st.q.clear();
+            st.queued = 0;
             cv.notify_all();
         }
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// How many bytes are pushed and not yet written: what the send mark
+    /// (BONEMESH_SEND_HWM_BYTES, D27) is measured against.
+    pub(crate) fn queued_bytes(&self) -> i64 {
+        self.shared.0.lock().unwrap().queued
     }
 
     /// How many frames are queued and not yet handed to the socket (test hook).
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.shared.0.lock().unwrap().q.len()
+    }
+
+    /// Holds the writer (test hook; see `State::held`).
+    #[cfg(test)]
+    pub(crate) fn hold(&self) {
+        self.shared.0.lock().unwrap().held = true;
+    }
+
+    /// Makes every later push fail without touching the socket or the writer, as
+    /// a writer that has just died would (test hook; use with `hold`).
+    #[cfg(test)]
+    pub(crate) fn fail_pushes(&self) {
+        self.shared.0.lock().unwrap().dead = true;
     }
 
     /// Whether the writer thread has exited (test hook).
@@ -144,7 +184,7 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, mut w: TcpStream) {
     loop {
         let next = {
             let mut st = m.lock().unwrap();
-            while st.q.is_empty() && !st.closing && !st.dead {
+            while held(&st) || (st.q.is_empty() && !st.closing && !st.dead) {
                 st = cv.wait(st).unwrap();
             }
             if st.dead || st.q.is_empty() {
@@ -154,7 +194,11 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, mut w: TcpStream) {
             }
         };
         let ok = match next {
-            Some(bytes) => w.write_all(&bytes).and_then(|_| w.flush()).is_ok(),
+            Some(bytes) => {
+                let ok = w.write_all(&bytes).and_then(|_| w.flush()).is_ok();
+                m.lock().unwrap().queued -= bytes.len() as i64;
+                ok
+            }
             None => false,
         };
         if !ok {
@@ -162,6 +206,7 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, mut w: TcpStream) {
             let mut st = m.lock().unwrap();
             st.dead = true;
             st.q.clear();
+            st.queued = 0;
             st.finished = true;
             cv.notify_all();
             return;

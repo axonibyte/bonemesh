@@ -268,13 +268,43 @@ public final class Node {
       // message that cannot arrive.
       return new SendResult(mid, false);
     }
-    boolean all = true;
-    for(JSONObject msg : segments) {
-      boolean ok = forward(msg);
-      if(!ok) enqueueRetry(msg);
-      all = ok && all;
+    // The send mark (D27, protocol.md §7 BONEMESH_SEND_HWM_BYTES) is decided once
+    // per MESSAGE, before any segment is sealed: while the next hop's link
+    // already holds the mark's worth of unwritten bytes, none of the message goes
+    // to it -- the whole message waits in the retry queue instead, or, if the
+    // queue has no room for all of it, nothing is queued -- and the result is
+    // false. A send never waits (a caller's event loop must not stall on it), and
+    // a message is never split across the mark. Below the mark the whole message
+    // goes, so the link can run over the mark by at most one message. Relayed
+    // data is held to the mark too (handleInner, nak "congested"); the node's own
+    // control frames bypass it, so the read side never waits and D26 cannot
+    // return.
+    String nh = routing.nextHop(to);
+    if(nh == null || overMark(nh)) {
+      enqueueRetryAll(to, segments);
+      return new SendResult(mid, false);
     }
-    return new SendResult(mid, all);
+    // A link that dies part-way through still takes the rest as one unit: every
+    // segment that did not go is queued together, or none is (D27).
+    List<JSONObject> failed = new ArrayList<>();
+    for(JSONObject msg : segments)
+      if(!forward(msg)) failed.add(msg);
+    if(!failed.isEmpty()) {
+      enqueueRetryAll(to, failed);
+      return new SendResult(mid, false);
+    }
+    return new SendResult(mid, true);
+  }
+
+  // The retry queue's bound per destination, in segments.
+  private static final int RETRY_QUEUE_MAX = 64;
+
+  // Whether the link to label holds the send mark's worth of unwritten bytes
+  // (D27). No mark (0), no label and no link are all "not over".
+  private boolean overMark(String nh) {
+    if(tunables.sendHwmBytes <= 0 || nh == null) return false;
+    PeerLink link = links.get(key(nh));
+    return link != null && link.outbox().queuedBytes() >= tunables.sendHwmBytes;
   }
 
   private record SendResult(String mid, boolean ok) { }
@@ -295,17 +325,41 @@ public final class Node {
     }
   }
 
-  // Queues an origin data message for later retry, bounded to 64 per
-  // destination. A no-op when retry is disabled (retryMaxMillis == 0).
+  // Queues one origin data message (a single segment) for retry, under the same
+  // all-or-nothing rule as enqueueRetryAll. Every send path queues whole
+  // messages through enqueueRetryAll; this one is the tests' way to stage single
+  // entries.
   private void enqueueRetry(JSONObject inner) {
-    if(tunables.retryMaxMillis <= 0) return;
-    String to = inner.optString("to", "");
+    enqueueRetryAll(inner.optString("to", ""), List.of(inner));
+  }
+
+  // Queues every segment of one message for retry, or none of them: a message
+  // the queue cannot hold whole is refused at the door rather than kept in part,
+  // which the receiver could not tell from one still arriving (D27). A refusal
+  // is not silent: the origin's ack listener gets a synthesized
+  // nak{reason:"queue-full"} (never on the wire), as it gets "expired" when a
+  // queued message runs out of lifetime. A no-op when retry is disabled
+  // (retryMaxMillis == 0).
+  private void enqueueRetryAll(String to, List<JSONObject> segments) {
+    if(tunables.retryMaxMillis <= 0 || segments.isEmpty()) return;
     long now = System.currentTimeMillis();
     synchronized(pending) {
-      List<PendingSend> q = pending.computeIfAbsent(key(to), k -> new ArrayList<>());
-      if(q.size() >= 64) return; // bounded: one dead destination can't grow without limit
-      q.add(new PendingSend(inner, now, now + tunables.retryBaseMillis, tunables.retryBaseMillis));
+      List<PendingSend> q = pending.get(key(to));
+      int held = q == null ? 0 : q.size();
+      if(held + segments.size() <= RETRY_QUEUE_MAX) {
+        if(q == null) {
+          q = new ArrayList<>();
+          pending.put(key(to), q);
+        }
+        for(JSONObject msg : segments)
+          q.add(new PendingSend(msg, now, now + tunables.retryBaseMillis, tunables.retryBaseMillis));
+        return;
+      }
     }
+    deliverAck(new JSONObject()
+        .put("type", "nak").put("mid", segments.get(0).optString("mid", ""))
+        .put("hop", label).put("reason", "queue-full")
+        .put("to", label).put("from", label).put("ttl", Messages.DEFAULT_TTL));
   }
 
   // Re-attempts due pending sends once per heartbeat: a landed message is
@@ -321,7 +375,9 @@ public final class Node {
     }
     for(PendingSend p : due) {
       String to = p.inner.optString("to", "");
-      boolean delivered = forward(p.inner);
+      // A retry is a caller's send too, so it waits while its link is over the
+      // mark (D27) rather than adding to the backlog it is waiting on.
+      boolean delivered = !overMark(routing.nextHop(to)) && forward(p.inner);
       boolean expired = now - p.enqueuedAt > tunables.retryMaxMillis;
       if(delivered || expired) {
         removePending(key(to), p);
@@ -521,6 +577,15 @@ public final class Node {
             });
             break;
           case FORWARD:
+            // Relayed data is held to the same send mark as the origin's (D27):
+            // without it the bound held at the sender and not one hop on. The
+            // segment is dropped here and the origin told which onward link is
+            // backed up; the receiver sweeps the partial.
+            String onward = routing.nextHop(inner.getString("to"));
+            if(overMark(onward)) {
+              emitNakHop(mid, from, onward, "congested");
+              break;
+            }
             // If the onward write fails, the next-hop link died between routing
             // and writing; name it as the failing hop (F2/D4, link-dead).
             if(!forward(d.message())) {

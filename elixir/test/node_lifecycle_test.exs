@@ -90,8 +90,8 @@ defmodule Bonemesh.NodeLifecycleTest do
 
     # p1 registers, then p2 reconnects and displaces it (accept path => not
     # initiator; the flag value is irrelevant to this guard).
-    GenServer.cast(node, {:link_up, "peer", p1})
-    GenServer.cast(node, {:link_up, "peer", p2})
+    GenServer.cast(node, {:link_up, "peer", p1, :atomics.new(1, signed: true)})
+    GenServer.cast(node, {:link_up, "peer", p2, :atomics.new(1, signed: true)})
     st = :sys.get_state(node)
     assert st.links["peer"].pid == p2, "reconnect did not replace the link"
     assert Routing.next_hop(st.routing, "peer") == "peer", "peer must be a live neighbor"

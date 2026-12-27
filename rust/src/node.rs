@@ -101,10 +101,13 @@ struct Tunables {
     rekey_frames: i64,
     rekey_timeout_ms: i64,
     keylog_path: String,
+    /// An application send waits in the retry queue while its link holds this
+    /// many unwritten bytes; 0 = no mark (D27, protocol.md §7).
+    send_hwm: i64,
 }
 
 fn load_tunables() -> Tunables {
-    Tunables {
+    let t = Tunables {
         probe_timeout_ms: env_i64("BONEMESH_PROBE_TIMEOUT_MS", 15000),
         idle_ms: env_i64("BONEMESH_IDLE_MS", 0),
         retry_base_ms: env_i64("BONEMESH_RETRY_BASE_MS", 500),
@@ -114,6 +117,18 @@ fn load_tunables() -> Tunables {
         rekey_frames: env_i64("BONEMESH_REKEY_FRAMES", 65536),
         rekey_timeout_ms: env_i64("BONEMESH_REKEY_TIMEOUT_MS", 10000),
         keylog_path: std::env::var("BONEMESH_KEYLOG").unwrap_or_default(),
+        send_hwm: 0,
+    };
+    Tunables { send_hwm: send_hwm_from(&|n| std::env::var(n).ok()), ..t }
+}
+
+// BONEMESH_SEND_HWM_BYTES through an explicit lookup, so a test can check the
+// override without setting the process environment, which every concurrently
+// running test reads when it builds a node.
+fn send_hwm_from(lookup: &dyn Fn(&str) -> Option<String>) -> i64 {
+    match lookup("BONEMESH_SEND_HWM_BYTES") {
+        Some(v) => v.parse().unwrap_or(1 << 20),
+        None => 1 << 20,
     }
 }
 
@@ -217,8 +232,13 @@ impl Node {
 
     /// Routes an application payload toward any reachable destination. Returns
     /// true if the message was handed to a next hop.
+    ///
+    /// False also when the message was queued for retry -- not routable yet, or
+    /// its next hop's link over the send mark (D27) -- as in every other port.
+    /// Until 3.3.4 this returned `send_mid(..).is_some()`, true for a queued
+    /// message, which contradicted the line above.
     pub fn send(&self, to: &str, payload: Value) -> bool {
-        self.send_mid(to, payload).is_some()
+        matches!(self.send_segments(to, payload), Some((_, true)))
     }
 
     /// Send that also returns the message id, so a caller can correlate the ack/nak
@@ -232,6 +252,23 @@ impl Node {
     /// Returning None also made "not routable yet" indistinguishable from "over a §0
     /// bound", which is a permanent failure.
     pub fn send_mid(&self, to: &str, payload: Value) -> Option<String> {
+        self.send_segments(to, payload).map(|(mid, _)| mid)
+    }
+
+    // The one application send path: the mid, and whether every segment was
+    // handed to a next hop now.
+    //
+    // The send mark (D27, protocol.md §7 BONEMESH_SEND_HWM_BYTES) is decided once
+    // per MESSAGE, before any segment is sealed: while the next hop's link already
+    // holds the mark's worth of unwritten bytes, none of the message goes to it --
+    // the whole message waits in the retry queue instead, or, if the queue has no
+    // room for all of it, nothing is queued -- and the result is false. A send
+    // never waits (a caller's event loop must not stall on it), and a message is
+    // never split across the mark. Below the mark the whole message goes, so the
+    // link can run over the mark by at most one message. Relayed data is held to
+    // the mark too (handle_data, nak "congested"); the node's own control frames
+    // bypass it, so the read side never waits and D26 cannot return.
+    fn send_segments(&self, to: &str, payload: Value) -> Option<(String, bool)> {
         let mid = message::new_mid();
         // Over a §0 bound means no conforming destination would reassemble it, so
         // the caller is told locally rather than the mesh carrying a message that
@@ -240,16 +277,21 @@ impl Node {
         // yields None: nothing was emitted and nothing will be.
         let segments = chunk::split(&mid, &self.inner.config.label, to, message::DEFAULT_TTL, payload).ok()?;
         let nh = self.inner.table.lock().unwrap().next_hop(to);
-        for msg in &segments {
-            let delivered = match &nh {
-                Some(nh) => send_to_link(&self.inner, nh, msg),
-                None => false,
-            };
-            if !delivered {
-                enqueue_retry(&self.inner, msg);
+        let nh = match nh {
+            Some(nh) if !over_mark(&self.inner, &nh) => nh,
+            _ => {
+                enqueue_retry_all(&self.inner, to, &segments);
+                return Some((mid, false));
             }
+        };
+        // A link that dies part-way through still takes the rest as one unit:
+        // every segment that did not go is queued together, or none is (D27).
+        let failed: Vec<Value> = segments.into_iter().filter(|msg| !send_to_link(&self.inner, &nh, msg)).collect();
+        if !failed.is_empty() {
+            enqueue_retry_all(&self.inner, to, &failed);
+            return Some((mid, false));
         }
-        Some(mid)
+        Some((mid, true))
     }
 
     /// Send with an explicit initial TTL — used by tests to force a relay to
@@ -326,7 +368,7 @@ impl Node {
 
         targets
             .iter()
-            .filter(|to| self.send_mid(to, payload.clone()).is_some())
+            .filter(|to| matches!(self.send_segments(to, payload.clone()), Some((_, true))))
             .count()
     }
 
@@ -619,6 +661,14 @@ fn handle_data(inner: &Arc<Inner>, msg: Value) {
     let nh = inner.table.lock().unwrap().next_hop(to);
     match nh {
         Some(nh) => {
+            if over_mark(inner, &nh) {
+                // Relayed data is held to the same send mark as the origin's
+                // (D27): without it the bound held at the sender and not one hop
+                // on. The segment is dropped here and the origin told which
+                // onward link is backed up; the receiver sweeps the partial.
+                emit_nak_hop(inner, mid, from, &nh, "congested");
+                return;
+            }
             let mut fwd = msg.clone();
             fwd["ttl"] = json!(ttl);
             if !send_to_link(inner, &nh, &fwd) {
@@ -758,25 +808,70 @@ fn sweep_link(inner: &Arc<Inner>, now: i64, peer: &str, link: &Arc<Mutex<Link>>)
     true
 }
 
-// Queues an origin data message for later retry, bounded to 64 per destination.
-// A no-op when retry is disabled (retry_max_ms == 0) (F2).
+/// The retry queue's bound per destination, in segments.
+const RETRY_QUEUE_MAX: usize = 64;
+
+// Whether the link to `label` holds the send mark's worth of unwritten bytes
+// (D27). No mark (0) and no link are both "not over".
+fn over_mark(inner: &Arc<Inner>, label: &str) -> bool {
+    if inner.tun.send_hwm <= 0 {
+        return false;
+    }
+    let link = { inner.links.lock().unwrap().get(&label.to_lowercase()).cloned() };
+    match link {
+        Some(link) => link.lock().unwrap().out.queued_bytes() >= inner.tun.send_hwm,
+        None => false,
+    }
+}
+
+// Queues one origin data message (a single segment) for retry, under the same
+// all-or-nothing rule as enqueue_retry_all. A no-op when retry is disabled (F2).
+// Every send path queues whole messages through enqueue_retry_all; this one is
+// the tests' way to stage single entries.
+#[cfg(test)]
 fn enqueue_retry(inner: &Arc<Inner>, msg: &Value) {
-    if inner.tun.retry_max_ms <= 0 {
+    let to = msg["to"].as_str().unwrap_or("").to_string();
+    enqueue_retry_all(inner, &to, std::slice::from_ref(msg));
+}
+
+// Queues every segment of one message for retry, or none of them: a message the
+// queue cannot hold whole is refused at the door rather than kept in part, which
+// the receiver could not tell from one still arriving (D27). A refusal is not
+// silent: the origin's ack listener gets a synthesized nak{reason:"queue-full"}
+// (never on the wire), as it gets "expired" when a queued message runs out of
+// lifetime. A no-op when retry is disabled (retry_max_ms == 0) (F2).
+fn enqueue_retry_all(inner: &Arc<Inner>, to: &str, segments: &[Value]) {
+    if inner.tun.retry_max_ms <= 0 || segments.is_empty() {
         return;
     }
-    let to = msg["to"].as_str().unwrap_or("").to_lowercase();
+    let to = to.to_lowercase();
     let now = now_millis();
-    let mut pending = inner.pending.lock().unwrap();
-    let q = pending.entry(to).or_default();
-    if q.len() >= 64 {
-        return; // bounded: one unreachable destination cannot grow without limit
+    let refused = {
+        let mut pending = inner.pending.lock().unwrap();
+        let held = pending.get(&to).map_or(0, |q| q.len());
+        if held + segments.len() > RETRY_QUEUE_MAX {
+            true
+        } else {
+            let q = pending.entry(to).or_default();
+            for msg in segments {
+                q.push(PendingSend {
+                    inner: msg.clone(),
+                    enqueued_at: now,
+                    next_at: now + inner.tun.retry_base_ms,
+                    delay: inner.tun.retry_base_ms,
+                });
+            }
+            false
+        }
+    };
+    if refused {
+        let mid = segments[0]["mid"].as_str().unwrap_or("").to_string();
+        let label = &inner.config.label;
+        deliver_ack(
+            inner,
+            json!({"type":"nak","mid":mid,"hop":label,"reason":"queue-full","to":label,"from":label,"ttl":message::DEFAULT_TTL}),
+        );
     }
-    q.push(PendingSend {
-        inner: msg.clone(),
-        enqueued_at: now,
-        next_at: now + inner.tun.retry_base_ms,
-        delay: inner.tun.retry_base_ms,
-    });
 }
 
 // Re-attempts due pending sends once per heartbeat: a landed message is dropped,
@@ -799,7 +894,9 @@ fn drain_retries(inner: &Arc<Inner>, now: i64) {
             }
             let to = e.inner["to"].as_str().unwrap_or("").to_string();
             let nh = inner.table.lock().unwrap().next_hop(&to);
-            let delivered = matches!(nh, Some(ref h) if send_to_link(inner, h, &e.inner));
+            // A retry is a caller's send too, so it waits while its link is over
+            // the mark (D27) rather than adding to the backlog it is waiting on.
+            let delivered = matches!(nh, Some(ref h) if !over_mark(inner, h) && send_to_link(inner, h, &e.inner));
             if delivered {
                 continue;
             }
@@ -1140,6 +1237,7 @@ mod lifecycle_tests {
                 rekey_frames: 65536,
                 rekey_timeout_ms: 10000,
                 keylog_path: String::new(),
+                send_hwm: 1 << 20,
             },
             links: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
@@ -1189,6 +1287,7 @@ mod lifecycle_tests {
                 rekey_frames: 65536,
                 rekey_timeout_ms: 10000,
                 keylog_path: String::new(),
+                send_hwm: 1 << 20,
             },
             links: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
@@ -1333,6 +1432,12 @@ mod lifecycle_tests {
             (0, 500, 30000, 60000)
         );
         assert_eq!((d.rekey_ms, d.rekey_frames, d.rekey_timeout_ms), (3600000, 65536, 10000));
+        assert_eq!(d.send_hwm, 1048576, "send mark default (D27)");
+        // Through a lookup rather than set_var: a 4096 mark leaking into the
+        // flood test beside this one slowed it enough to starve the D26 close test.
+        let env = |v: &'static str| move |n: &str| (n == "BONEMESH_SEND_HWM_BYTES").then(|| v.to_string());
+        assert_eq!(send_hwm_from(&env("4096")), 4096, "BONEMESH_SEND_HWM_BYTES override ignored");
+        assert_eq!(send_hwm_from(&env("4k")), 1048576, "unparseable mark did not fall back");
     }
 
     // F1: on a dial collision both ends keep the session initiated by the
@@ -1620,6 +1725,10 @@ mod sendlock_tests {
     use std::time::Instant;
 
     fn inner(label: &str) -> Arc<Inner> {
+        inner_tun(label, load_tunables())
+    }
+
+    fn inner_tun(label: &str, tun: Tunables) -> Arc<Inner> {
         Arc::new(Inner {
             config: Config {
                 label: label.into(),
@@ -1628,7 +1737,7 @@ mod sendlock_tests {
                 cert: Value::Null,
                 id_private: [0u8; 32],
             },
-            tun: load_tunables(),
+            tun,
             links: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
             ack_listeners: Mutex::new(Vec::new()),
@@ -1676,7 +1785,10 @@ mod sendlock_tests {
     fn both_ends_sending_at_once_do_not_wedge_the_link() {
         const COUNT: usize = 1500;
         let pad = "x".repeat(8000);
-        let (ia, ib) = (inner("a"), inner("b"));
+        // A refused send is retried below, as a caller does (D27); the node's own
+        // retry queue is off so each payload is delivered exactly once.
+        let no_retry = || Tunables { retry_max_ms: 0, ..load_tunables() };
+        let (ia, ib) = (inner_tun("a", no_retry()), inner_tun("b", no_retry()));
         let (rx_a, rx_b) = (listen(&ia), listen(&ib));
         let (ca, cb) = pair();
         let (ra, rb) = (BufReader::new(ca.try_clone().unwrap()), BufReader::new(cb.try_clone().unwrap()));
@@ -1690,7 +1802,11 @@ mod sendlock_tests {
             let done = done_tx.clone();
             thread::spawn(move || {
                 for i in 0..COUNT {
-                    node.send_mid(to, json!({"i": i, "pad": pad}));
+                    // Over the send mark (D27) a send is refused rather than made
+                    // to wait; a caller backs off and sends again.
+                    while !node.send(to, json!({"i": i, "pad": pad})) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 let _ = done.send(to.to_string());
             });
@@ -1817,5 +1933,291 @@ mod sendlock_tests {
             "gave up after {:?}, before the deadline",
             start.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod hwm_tests {
+    //! The send mark (protocol.md §7, defect D27): a link's unwritten backlog is
+    //! bounded by refusing whole messages at the door, never by making a send
+    //! wait (D26), and a refused message is queued whole or not at all.
+    //!
+    //! A stuck link here is one whose outbox writer is held (outbox `hold`), so
+    //! every push stays counted in `queued_bytes`. An unread loopback socket is
+    //! not enough on its own -- its buffer swallows whole segments, and a test
+    //! would race the writer -- and filling that buffer first pins up to 16 MiB
+    //! of kernel memory per socket on this box, which starved the D26 close test
+    //! running beside these.
+    //!
+    //! What these tests do NOT prove: that two real nodes under load settle at
+    //! the mark. The flood test in sendlock_tests carries that.
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc::Receiver;
+    use std::time::Instant;
+
+    fn node(send_hwm: i64) -> Node {
+        let inner = Arc::new(Inner {
+            config: Config {
+                label: "self".into(),
+                mesh: "m".into(),
+                root_public: vec![],
+                cert: Value::Null,
+                id_private: [0u8; 32],
+            },
+            tun: Tunables { retry_max_ms: 100_000, send_hwm, ..load_tunables() },
+            links: Mutex::new(HashMap::new()),
+            listeners: Mutex::new(Vec::new()),
+            ack_listeners: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+            table: Mutex::new(routing::Table::new("self")),
+            dedup: Mutex::new(routing::Dedup::new(16)),
+            reassembler: Mutex::new(chunk::Reassembler::new()),
+            keylog_mu: Mutex::new(()),
+            stop: AtomicBool::new(false),
+        });
+        Node { inner, port: 0 }
+    }
+
+    fn transport() -> Transport {
+        Transport::new(&crate::handshake::Session {
+            send_key: vec![0u8; 32],
+            receive_key: vec![0u8; 32],
+            peer_cert: json!({"label": "peer"}),
+            h: [0u8; 32],
+        })
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn link_of(n: &Node, label: &str) -> Arc<Mutex<Link>> {
+        n.inner.links.lock().unwrap().get(label).cloned().unwrap()
+    }
+
+    fn queued(n: &Node, label: &str) -> i64 {
+        link_of(n, label).lock().unwrap().out.queued_bytes()
+    }
+
+    // Registers a link to `label` whose outbox writer is held, so nothing it is
+    // given is written and every push stays counted. Returns the far end, which
+    // must outlive the test.
+    fn stuck_link(n: &Node, label: &str) -> TcpStream {
+        let (near, far) = pair();
+        let r = BufReader::new(near.try_clone().unwrap());
+        register(&n.inner, label, near, r, transport(), true, "");
+        link_of(n, label).lock().unwrap().out.hold();
+        far
+    }
+
+    // Registers a link to `label` whose far end is read; returns the inner
+    // messages the node writes to it, opened with the mirror transport.
+    fn read_link(n: &Node, label: &str) -> Receiver<Value> {
+        let (near, far) = pair();
+        let r = BufReader::new(near.try_clone().unwrap());
+        register(&n.inner, label, near, r, transport(), true, "");
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let mut rd = BufReader::new(far);
+            let mut open = transport();
+            while let Ok(raw) = read_line(&mut rd, frame::TRANSPORT_CAP) {
+                let Ok(carrier) = serde_json::from_slice::<Value>(&raw) else { return };
+                let Ok(msg) = open.open(&carrier) else { return };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    // Makes the link hold at least one byte unwritten; the mark must be 1.
+    fn over_the_mark(n: &Node, label: &str) {
+        assert_eq!(n.inner.tun.send_hwm, 1);
+        assert!(link_of(n, label).lock().unwrap().out.push(b"backlog".to_vec()));
+        assert!(queued(n, label) >= 1, "precondition: the link is not over the mark");
+    }
+
+    // A payload that splits into exactly k segments.
+    fn multi(k: usize) -> Value {
+        let p = json!({"pad": "x".repeat((k - 1) * chunk::MAX_SEGMENT_BYTES + 100)});
+        let segs = chunk::split("dddddddddddddddddddddddddddddddd", "self", "peer", message::DEFAULT_TTL, p.clone()).unwrap();
+        assert_eq!(segs.len(), k, "precondition: payload segment count");
+        p
+    }
+
+    fn pending(n: &Node, dest: &str) -> usize {
+        n.inner.pending.lock().unwrap().get(dest).map_or(0, |q| q.len())
+    }
+
+    fn fill(n: &Node, dest: &str, count: usize) {
+        for i in 0..count {
+            let mid = format!("{:032}", i);
+            enqueue_retry(&n.inner, &message::data(&mid, "self", dest, message::DEFAULT_TTL, json!({})));
+        }
+        assert_eq!(pending(n, dest), count, "precondition: queue fill");
+    }
+
+    fn nak_of(acks: &Receiver<Value>, reason: &str) -> Value {
+        let a = acks.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| panic!("no nak{{reason:{reason}}} reached the ack listener"));
+        assert_eq!((a["type"].as_str(), a["reason"].as_str()), (Some("nak"), Some(reason)), "got {a}");
+        a
+    }
+
+    // Below the mark every segment goes, even though the first one crosses it:
+    // admission is decided once per message, so a message is never split across
+    // the mark.
+    #[test]
+    fn below_the_mark_the_whole_message_goes() {
+        let n = node(1);
+        let _far = stuck_link(&n, "peer");
+        assert_eq!(queued(&n, "peer"), 0, "precondition: nothing queued yet");
+        assert!(n.send("peer", multi(3)), "a send below the mark was refused");
+        assert_eq!(pending(&n, "peer"), 0, "segments went to the retry queue instead of the link");
+        let b = queued(&n, "peer");
+        assert!(b >= 2 * chunk::MAX_SEGMENT_BYTES as i64, "only {b} bytes reached the link: the message was cut at the mark");
+    }
+
+    // At or over the mark none of the message goes to the link, all of it waits
+    // in the retry queue, and the send reports false. Asserted from both sides.
+    #[test]
+    fn over_the_mark_the_whole_message_waits_and_nothing_is_written() {
+        let n = node(1);
+        let _far = stuck_link(&n, "peer");
+        over_the_mark(&n, "peer");
+        let before = queued(&n, "peer");
+        assert!(!n.send("peer", multi(3)), "a send over the mark reported it was handed to the link");
+        assert_eq!(queued(&n, "peer"), before, "the link took bytes of a message refused at the mark");
+        assert_eq!(pending(&n, "peer"), 3, "the retry queue does not hold the whole message");
+    }
+
+    // With the mark at 0 there is no mark: 3.3.3's behaviour.
+    #[test]
+    fn a_zero_mark_admits_every_send() {
+        let n = node(0);
+        let _far = stuck_link(&n, "peer");
+        assert!(link_of(&n, "peer").lock().unwrap().out.push(b"backlog".to_vec()));
+        assert!(queued(&n, "peer") >= 1, "precondition: the link holds a backlog");
+        assert!(n.send("peer", json!({"x": 1})), "a send was refused with the mark disabled");
+    }
+
+    // A message the retry queue cannot hold whole is refused at the door -- none
+    // of it is queued -- and the origin hears so at once, instead of 64 segments
+    // of it being kept and the rest dropped without a word.
+    #[test]
+    fn a_message_the_queue_cannot_hold_whole_is_refused_and_reported() {
+        let n = node(1);
+        let acks = n.add_ack_listener();
+        let _far = stuck_link(&n, "peer");
+        over_the_mark(&n, "peer");
+        fill(&n, "peer", RETRY_QUEUE_MAX - 1);
+        let mid = n.send_mid("peer", multi(2)).expect("within §0");
+        assert_eq!(pending(&n, "peer"), RETRY_QUEUE_MAX - 1, "part of a message the queue could not hold whole was kept");
+        assert_eq!(nak_of(&acks, "queue-full")["mid"], json!(mid));
+    }
+
+    // The link-dead path takes the same rule: a link that fails during the send
+    // loop queues every segment that did not go as one unit, or none of them.
+    #[test]
+    fn a_link_that_fails_during_the_send_queues_the_rest_as_one_unit() {
+        let n = node(1);
+        let acks = n.add_ack_listener();
+        let _far = stuck_link(&n, "peer");
+        link_of(&n, "peer").lock().unwrap().out.fail_pushes(); // routed, but every push now fails
+        fill(&n, "peer", RETRY_QUEUE_MAX - 1);
+        assert!(!n.send("peer", multi(2)), "a send on a dead link reported success");
+        assert_eq!(pending(&n, "peer"), RETRY_QUEUE_MAX - 1, "the dead-link path queued part of a message");
+        nak_of(&acks, "queue-full");
+
+        // And with room, all of it is queued.
+        n.inner.pending.lock().unwrap().clear();
+        n.send("peer", multi(3));
+        assert_eq!(pending(&n, "peer"), 3, "the dead-link path did not queue the whole message");
+    }
+
+    // A retry waits while its link is over the mark rather than adding to the
+    // backlog it is waiting on.
+    #[test]
+    fn a_retry_waits_while_its_link_is_over_the_mark() {
+        let n = node(1);
+        let _far = stuck_link(&n, "peer");
+        over_the_mark(&n, "peer");
+        fill(&n, "peer", 1);
+        let before = queued(&n, "peer");
+        drain_retries(&n.inner, now_millis() + 10_000);
+        assert_eq!(pending(&n, "peer"), 1, "a retry was drained onto a link over the mark");
+        assert_eq!(queued(&n, "peer"), before, "a retry wrote bytes to a link over the mark");
+    }
+
+    // ...and goes once the link is under it (the control for the test above).
+    #[test]
+    fn a_retry_goes_once_its_link_is_under_the_mark() {
+        let n = node(1 << 20);
+        let _far = stuck_link(&n, "peer");
+        fill(&n, "peer", 1);
+        drain_retries(&n.inner, now_millis() + 10_000);
+        assert_eq!(pending(&n, "peer"), 0, "a retry was not sent with its link under the mark");
+    }
+
+    // Relayed data is held to the mark too: the relay drops the segment and tells
+    // the origin which onward link was backed up. Asserted from both sides.
+    #[test]
+    fn relayed_data_over_the_mark_is_dropped_and_naked_congested() {
+        let n = node(1);
+        let _far = stuck_link(&n, "next");
+        let from_origin = read_link(&n, "origin");
+        over_the_mark(&n, "next");
+        let before = queued(&n, "next");
+        let mid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        handle_data(&n.inner, message::data(mid, "origin", "next", message::DEFAULT_TTL, json!({"x": 1})));
+        assert_eq!(queued(&n, "next"), before, "a relayed segment went onto a link over the mark");
+        let got = from_origin.recv_timeout(Duration::from_secs(2)).expect("the origin was not told its relayed message was dropped");
+        assert_eq!(
+            (got["type"].as_str(), got["reason"].as_str(), got["mid"].as_str(), got["hop"].as_str()),
+            (Some("nak"), Some("congested"), Some(mid), Some("next")),
+            "got {got}"
+        );
+    }
+
+    // Below the mark a relay forwards as before (the control for the test above).
+    #[test]
+    fn relayed_data_below_the_mark_is_forwarded() {
+        let n = node(1 << 20);
+        let _far = stuck_link(&n, "next");
+        let _o = read_link(&n, "origin");
+        handle_data(&n.inner, message::data("ffffffffffffffffffffffffffffffff", "origin", "next", message::DEFAULT_TTL, json!({"x": 1})));
+        assert!(queued(&n, "next") > 0, "a relayed segment below the mark was not forwarded");
+    }
+
+    // Control frames bypass the mark, so a link over it still carries the acks,
+    // echoes and routing its peer is waiting on (D26).
+    #[test]
+    fn control_frames_bypass_the_mark() {
+        let n = node(1);
+        let _far = stuck_link(&n, "peer");
+        over_the_mark(&n, "peer");
+        let before = queued(&n, "peer");
+        route_control(&n.inner, &message::ack_to("abababababababababababababababab", "self", "peer", message::DEFAULT_TTL));
+        assert!(queued(&n, "peer") > before, "an ack was held back by the send mark");
+    }
+
+    // The count falls as bytes are written, so a link that drains is admitted
+    // again: a mark that only ever rose would refuse a healthy link for good.
+    #[test]
+    fn the_mark_clears_as_the_backlog_is_written() {
+        let n = node(1);
+        let got = read_link(&n, "peer");
+        assert!(n.send("peer", json!({"x": 1})), "first send refused");
+        got.recv_timeout(Duration::from_secs(2)).expect("first send never arrived");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queued(&n, "peer") != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(queued(&n, "peer"), 0, "bytes still counted after the backlog was written");
+        assert!(n.send("peer", json!({"x": 2})), "a drained link was refused");
     }
 }

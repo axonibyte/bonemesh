@@ -212,33 +212,93 @@ final class Node
             // message that cannot arrive.
             return [$mid, false];
         }
+        // The send mark (protocol.md §7, D27) is decided once per MESSAGE, before
+        // any segment is sealed: while the next hop's link already holds the mark's
+        // worth of unwritten bytes, none of the message goes to it -- the whole
+        // message waits in the retry queue instead (or, with no room for all of
+        // it, nothing is queued and the origin is told) -- and the send reports
+        // false. A send never waits, and a message is never split across the mark:
+        // below it the whole message goes, so a link runs over the mark by at most
+        // one message.
         $nh = $this->table->nextHop($to);
-        $all = true;
+        if ($nh === null || $this->overMark($nh)) {
+            $this->enqueueRetryAll($to, $segments);
+            return [$mid, false];
+        }
+        // A link that dies part-way through still takes the rest as one unit:
+        // every segment that did not go is queued together, or none is (D27).
+        $failed = [];
         foreach ($segments as $msg) {
-            $ok = $nh !== null && $this->sendToLink($nh, $msg);
-            if (!$ok) {
-                $this->enqueueRetry($msg);
-                $all = false;
+            if (!$this->sendToLink($nh, $msg)) {
+                $failed[] = $msg;
             }
         }
-        return [$mid, $all];
+        if ($failed !== []) {
+            $this->enqueueRetryAll($to, $failed);
+            return [$mid, false];
+        }
+        return [$mid, true];
     }
 
-    // Queues an origin data message for later retry, bounded to 64 per
-    // destination. A no-op when retry is disabled (retryMaxMs === 0).
+    // Whether the link to $label holds the send mark's worth of unwritten bytes
+    // (D27): what is still in its conn's 'out' buffer. No mark (0) and no link
+    // are both "not over".
+    private function overMark(string $label): bool
+    {
+        $hwm = (int) ($this->tun['sendHwm'] ?? 0);
+        if ($hwm <= 0) {
+            return false;
+        }
+        $id = $this->links[strtolower($label)] ?? null;
+        if ($id === null || !isset($this->conns[$id])) {
+            return false;
+        }
+        return strlen($this->conns[$id]['out'] ?? '') >= $hwm;
+    }
+
+    // The retry queue's bound per destination, counted in segments.
+    private const RETRY_QUEUE_MAX = 64;
+
+    // Queues one origin data message (a single segment) for retry, under the
+    // same all-or-nothing rule as enqueueRetryAll.
     private function enqueueRetry(array $inner): void
     {
-        if (($this->tun['retryMaxMs'] ?? 0) <= 0) {
+        $this->enqueueRetryAll((string) ($inner['to'] ?? ''), [$inner]);
+    }
+
+    // Queues every segment of one message for retry, or none of them: a message
+    // the queue cannot hold whole is refused at the door rather than kept in
+    // part, which the receiver could not tell from one still arriving (D27). A
+    // refusal is not silent: the ack listeners get a synthesized
+    // nak{reason:"queue-full"} (never on the wire), as they get "expired" when a
+    // queued message runs out of lifetime. A no-op when retry is disabled
+    // (retryMaxMs === 0).
+    private function enqueueRetryAll(string $to, array $segments): void
+    {
+        if (($this->tun['retryMaxMs'] ?? 0) <= 0 || $segments === []) {
             return;
         }
-        $to = strtolower((string) ($inner['to'] ?? ''));
-        $now = self::nowMs();
+        $to = strtolower($to);
         $q = $this->pending[$to] ?? [];
-        if (count($q) >= 64) {
-            return; // bounded: one unreachable destination cannot grow without limit
+        if (count($q) + count($segments) > self::RETRY_QUEUE_MAX) {
+            $this->localNak((string) ($segments[0]['mid'] ?? ''), 'queue-full');
+            return;
         }
-        $q[] = ['inner' => $inner, 'enqueuedAt' => $now, 'nextAt' => $now + $this->tun['retryBaseMs'], 'delay' => $this->tun['retryBaseMs']];
+        $now = self::nowMs();
+        foreach ($segments as $inner) {
+            $q[] = ['inner' => $inner, 'enqueuedAt' => $now, 'nextAt' => $now + $this->tun['retryBaseMs'], 'delay' => $this->tun['retryBaseMs']];
+        }
         $this->pending[$to] = $q;
+    }
+
+    // Reports a nak to this node's own ack listeners (never on the wire).
+    private function localNak(string $mid, string $reason): void
+    {
+        foreach ($this->ackListeners as $cb) {
+            $cb(['type' => 'nak', 'mid' => $mid, 'hop' => $this->cfg['label'],
+                'reason' => $reason, 'to' => $this->cfg['label'],
+                'from' => $this->cfg['label'], 'ttl' => Message::DEFAULT_TTL]);
+        }
     }
 
     // Re-attempts due pending sends once per heartbeat: a landed message is
@@ -256,16 +316,14 @@ final class Node
                 }
                 $to = (string) ($p['inner']['to'] ?? '');
                 $nh = $this->table->nextHop($to);
-                $delivered = $nh !== null && $this->sendToLink($nh, $p['inner']);
+                // A retry is a caller's send too, so it waits while its link is
+                // over the mark (D27) rather than adding to the backlog it is
+                // waiting on.
+                $delivered = $nh !== null && !$this->overMark($nh) && $this->sendToLink($nh, $p['inner']);
                 $expired = $nowMs - $p['enqueuedAt'] > $this->tun['retryMaxMs'];
                 if ($delivered || $expired) {
                     if (!$delivered && $expired) {
-                        $mid = (string) ($p['inner']['mid'] ?? '');
-                        foreach ($this->ackListeners as $cb) {
-                            $cb(['type' => 'nak', 'mid' => $mid, 'hop' => $this->cfg['label'],
-                                'reason' => 'expired', 'to' => $this->cfg['label'],
-                                'from' => $this->cfg['label'], 'ttl' => Message::DEFAULT_TTL]);
-                        }
+                        $this->localNak((string) ($p['inner']['mid'] ?? ''), 'expired');
                     }
                     continue; // drop
                 }
@@ -370,8 +428,9 @@ final class Node
     // to each other faster than the other read each stalled the other, and after
     // the 5 s a frame half on the wire was abandoned, which the peer can only read
     // as a broken session. The remainder now waits in the conn's 'out' buffer and
-    // serve() writes it whenever the socket is writable, between reads. Like the
-    // JS and Python ports' socket buffers, the queue is unbounded.
+    // serve() writes it whenever the socket is writable, between reads. The
+    // queue itself never refuses a frame; what bounds it is the send mark
+    // (D27), which application sends and relayed data are admitted against.
     private function queue(int $id, string $frame): bool
     {
         if (!isset($this->conns[$id])) {
@@ -919,6 +978,14 @@ final class Node
         $nh = $this->table->nextHop($to);
         if ($nh === null) {
             $this->emitNak($mid, $from, 'no-route');
+            return;
+        }
+        if ($this->overMark($nh)) {
+            // Relayed data is held to the same send mark as the origin's (D27):
+            // without it the bound held at the sender and not one hop on. The
+            // segment is dropped here and the origin told which onward link is
+            // backed up; the receiver sweeps the partial (chunk timeout).
+            $this->emitNakHop($mid, $from, $nh, 'congested');
             return;
         }
         $fwd = $msg;

@@ -22,3 +22,15 @@ def test_a_tunable_value_is_parsed_strictly(monkeypatch):
     assert load_tunables().probe_timeout_ms == 1200
     monkeypatch.setenv("BONEMESH_PROBE_TIMEOUT_MS", "-1")
     assert load_tunables().probe_timeout_ms == -1
+
+
+def test_the_send_mark_defaults_to_one_mebibyte_and_reads_the_environment(monkeypatch):
+    # D27 (protocol.md section 0 and 7).
+    monkeypatch.delenv("BONEMESH_SEND_HWM_BYTES", raising=False)
+    assert load_tunables().send_hwm_bytes == 1048576
+    monkeypatch.setenv("BONEMESH_SEND_HWM_BYTES", "4096")
+    assert load_tunables().send_hwm_bytes == 4096
+    monkeypatch.setenv("BONEMESH_SEND_HWM_BYTES", "0")
+    assert load_tunables().send_hwm_bytes == 0
+    monkeypatch.setenv("BONEMESH_SEND_HWM_BYTES", "1_000")
+    assert load_tunables().send_hwm_bytes == 1048576

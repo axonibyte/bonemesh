@@ -49,7 +49,8 @@ environment at node start and all with defaults chosen so a peer never has to
 assume anything about them: `BONEMESH_PROBE_TIMEOUT_MS` (15000), `BONEMESH_IDLE_MS`
 (0 = disabled), `BONEMESH_RETRY_BASE_MS`/`_CAP_MS`/`_MAX_MS` (500 / 30000 /
 60000; 0 disables retry), `BONEMESH_REKEY_MS`/`_FRAMES`/`_TIMEOUT_MS`
-(3600000 / 65536 / 10000), and `BONEMESH_KEYLOG` (unset = off).
+(3600000 / 65536 / 10000), and `BONEMESH_KEYLOG` (unset = off). 3.3.4 adds
+`BONEMESH_SEND_HWM_BYTES` (1048576; 0 = no mark), the per-link send mark of §7.
 
 A tunable's value is read strictly: an optional sign followed by decimal digits and
 nothing else. Anything else — trailing text, digit separators, surrounding
@@ -223,8 +224,9 @@ down. A destination sends one ack per application message, on completed reassemb
 
 `hop` is the node that actually failed — itself for a local drop, the dead
 next-hop label for a broken onward link — never the final destination. `reason` is
-a short token; `ttl`, `no-route` and `link-dead` are the ones the reference
-implementations emit, and a receiver tolerates any other (§8).
+a short token; `ttl`, `no-route`, `link-dead` and `congested` are the ones the
+reference implementations emit, and a receiver tolerates any other (§8).
+`congested` (3.3.4, §7) names the onward hop whose link was over the send mark.
 
 **`disco` — reachability and cost, to neighbors (§5, §6).**
 
@@ -463,7 +465,28 @@ safely. The origin observes them through an ack listener; the boolean return of
   lifetime (`BONEMESH_RETRY_MAX_MS`, default 60 s; 0 disables) is spent, at which
   point the origin is told via a synthesized `nak{reason:"expired"}` on its ack
   listener. One dead peer never busy-loops or head-of-line-blocks the rest, and
-  `send`'s boolean is unchanged (queueing is additive).
+  `send`'s boolean is unchanged (queueing is additive). The 64-entry bound
+  counts segments, and a message enters the queue whole or not at all: if the
+  queue cannot hold every segment that did not go, none is queued and the origin
+  is told at once via a synthesized `nak{reason:"queue-full"}` on its ack
+  listener, never a silent partial (defect D27).
+- **Send mark (3.3.4, defect D27).** Each link counts the bytes handed to it and
+  not yet written to its socket. `send` never waits on that backlog — a caller's
+  event loop must not stall on a peer (D26) — and is never unbounded by it:
+  - An application send (`send`, the mid-returning send, `broadcast`) is
+    admitted **once per message, before any segment goes**. Below
+    `BONEMESH_SEND_HWM_BYTES` on the next hop's link every segment goes; at or
+    over it none does, the message is queued for retry as above, and `send`
+    returns false. So a link runs over the mark by at most one message, and any
+    message within §0 can go on an idle link. A retry waits while its link is
+    over the mark.
+  - **Relayed** `data` is held to the same mark: a relay whose onward link is
+    at or over it drops the segment and returns `nak{reason:"congested"}` naming
+    that onward hop, so the bound holds at every hop and not only the origin.
+  - The node's own control frames (`ack`, `nak`, `probe`, `echo`, `disco`,
+    `rekey`, `bye`) bypass the mark, so the read side never waits on it.
+  - The mark is local behavior: two nodes with different values interoperate,
+    and 0 restores 3.3.3's unbounded queueing.
 
 ## 8. Versioning and negotiation
 

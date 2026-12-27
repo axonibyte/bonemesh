@@ -8,8 +8,9 @@
 // carries, there to keep it that way. Its close was already bounded (D23,
 // close-flush.test.js).
 //
-// What this does not prove: anything about memory -- the socket's buffer is
-// unbounded, as it always was.
+// What this does not prove: anything about memory. Since 3.3.4 an app send is
+// refused while its link is over the send mark (D27); send-mark.test.js carries
+// that bound.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -58,9 +59,15 @@ test('both ends sending at once do not wedge the link', async () => {
     await waitFor(() => beta.send('alpha', { warm: true }) , 5000);
     await waitFor(() => alpha.routeTable().beta && beta.routeTable().alpha, 5000);
 
+    // A refused send is resent below, as a caller does (D27); the nodes' own
+    // retry queues are off for the flood so each payload is delivered once.
+    alpha.tun.retryMaxMs = 0;
+    beta.tun.retryMaxMs = 0;
     const flood = async (node, to) => {
       for (let i = 0; i < count; i++) {
-        node.send(to, { i, pad });
+        // Over the send mark (D27) a send is refused rather than made to wait; a
+        // caller backs off and sends again.
+        while (!node.send(to, { i, pad })) await new Promise((r) => setTimeout(r, 5));
         if (i % 50 === 0) await new Promise((r) => setImmediate(r)); // let the readers run
       }
     };

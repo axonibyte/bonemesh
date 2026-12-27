@@ -38,6 +38,9 @@ class Tunables:
     rekey_frames: int = 65536
     rekey_timeout_ms: int = 10000
     keylog_path: str = ""
+    # D27 (protocol.md §7): an app send is refused, whole, while its next hop's
+    # link holds this many unwritten bytes; 0 = no mark.
+    send_hwm_bytes: int = 1048576
 
 
 def load_tunables() -> Tunables:
@@ -51,4 +54,5 @@ def load_tunables() -> Tunables:
         rekey_frames=_env_int("BONEMESH_REKEY_FRAMES", 65536),
         rekey_timeout_ms=_env_int("BONEMESH_REKEY_TIMEOUT_MS", 10000),
         keylog_path=os.environ.get("BONEMESH_KEYLOG", ""),
+        send_hwm_bytes=_env_int("BONEMESH_SEND_HWM_BYTES", 1048576),
     )

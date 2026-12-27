@@ -25,6 +25,9 @@ final class Tunables {
   final long rekeyFrames;
   final long rekeyTimeoutMillis;
   final String keylogPath;
+  // An application send waits in the retry queue while its link holds this many
+  // unwritten bytes; 0 = no mark (D27, protocol.md §7).
+  final long sendHwmBytes;
 
   private Tunables() {
     this.probeTimeoutMillis = envLong("BONEMESH_PROBE_TIMEOUT_MS", 15000L);
@@ -37,6 +40,13 @@ final class Tunables {
     this.rekeyTimeoutMillis = envLong("BONEMESH_REKEY_TIMEOUT_MS", 10000L);
     String kl = System.getenv("BONEMESH_KEYLOG");
     this.keylogPath = kl == null ? "" : kl;
+    this.sendHwmBytes = sendHwmFrom(System::getenv);
+  }
+
+  // BONEMESH_SEND_HWM_BYTES through an explicit lookup, so a test can check the
+  // override without a process environment the JVM will not let it set.
+  static long sendHwmFrom(java.util.function.Function<String, String> env) {
+    return parseLong(env.apply("BONEMESH_SEND_HWM_BYTES"), 1L << 20);
   }
 
   // Package-visible test seam: build tunables with explicit values instead of
@@ -53,6 +63,7 @@ final class Tunables {
     this.rekeyFrames = rekeyFrames;
     this.rekeyTimeoutMillis = rekeyTimeoutMillis;
     this.keylogPath = "";
+    this.sendHwmBytes = 1L << 20;
   }
 
   /** @return the tunables resolved from the current environment */
@@ -93,10 +104,32 @@ final class Tunables {
     this.rekeyFrames = 65536L;
     this.rekeyTimeoutMillis = 10000L;
     this.keylogPath = keylogPath;
+    this.sendHwmBytes = 1L << 20;
+  }
+
+  // Explicit retry lifetime and send mark; everything else at its default.
+  static Tunables forTestHwm(long retryMaxMillis, long sendHwmBytes) {
+    return new Tunables(retryMaxMillis, sendHwmBytes);
+  }
+
+  private Tunables(long retryMaxMillis, long sendHwmBytes) {
+    this.probeTimeoutMillis = 15000L;
+    this.idleMillis = 0L;
+    this.retryBaseMillis = 500L;
+    this.retryCapMillis = 30000L;
+    this.retryMaxMillis = retryMaxMillis;
+    this.rekeyMillis = 3600000L;
+    this.rekeyFrames = 65536L;
+    this.rekeyTimeoutMillis = 10000L;
+    this.keylogPath = "";
+    this.sendHwmBytes = sendHwmBytes;
   }
 
   private static long envLong(String name, long fallback) {
-    String v = System.getenv(name);
+    return parseLong(System.getenv(name), fallback);
+  }
+
+  private static long parseLong(String v, long fallback) {
     if(v == null || v.isEmpty()) return fallback;
     try {
       return Long.parseLong(v.trim());

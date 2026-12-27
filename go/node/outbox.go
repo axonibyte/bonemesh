@@ -24,13 +24,15 @@ const flushDeadline = 5 * time.Second
 // Python ports have always behaved -- their socket writes buffer rather than
 // block -- and, like theirs, the queue is unbounded.
 type outbox struct {
-	conn    net.Conn
-	mu      sync.Mutex
-	cond    *sync.Cond
-	q       [][]byte
-	closing bool // no further pushes; close once drained
-	dead    bool // the writer has stopped; nothing more will be written
-	done    chan struct{}
+	conn     net.Conn
+	mu       sync.Mutex
+	cond     *sync.Cond
+	q        [][]byte
+	queued   int64 // bytes pushed and not yet written, the one being written included
+	closing  bool  // no further pushes; close once drained
+	failPush bool  // test seam: every push fails while the socket and route stay up
+	dead     bool  // the writer has stopped; nothing more will be written
+	done     chan struct{}
 }
 
 func newOutbox(conn net.Conn) *outbox {
@@ -45,12 +47,21 @@ func newOutbox(conn net.Conn) *outbox {
 func (o *outbox) push(b []byte) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closing || o.dead {
+	if o.closing || o.dead || o.failPush {
 		return false
 	}
 	o.q = append(o.q, b)
+	o.queued += int64(len(b))
 	o.cond.Signal()
 	return true
+}
+
+// queuedBytes is how much is pushed and not yet written: what the send mark
+// (BONEMESH_SEND_HWM_BYTES) is measured against.
+func (o *outbox) queuedBytes() int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.queued
 }
 
 func (o *outbox) run() {
@@ -63,6 +74,7 @@ func (o *outbox) run() {
 		if len(o.q) == 0 || o.dead {
 			o.dead = true
 			o.q = nil
+			o.queued = 0
 			o.mu.Unlock()
 			o.conn.Close()
 			return
@@ -71,10 +83,15 @@ func (o *outbox) run() {
 		o.q[0] = nil
 		o.q = o.q[1:]
 		o.mu.Unlock()
-		if _, err := o.conn.Write(b); err != nil {
+		_, err := o.conn.Write(b)
+		o.mu.Lock()
+		o.queued -= int64(len(b))
+		o.mu.Unlock()
+		if err != nil {
 			o.mu.Lock()
 			o.dead = true
 			o.q = nil
+			o.queued = 0
 			o.mu.Unlock()
 			o.conn.Close()
 			return
@@ -120,6 +137,7 @@ func (o *outbox) destroy() {
 	o.mu.Lock()
 	o.dead = true
 	o.q = nil
+	o.queued = 0
 	o.cond.Signal()
 	o.mu.Unlock()
 	o.conn.Close()

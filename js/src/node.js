@@ -121,6 +121,9 @@ function closeAfterFlush(socket) {
   }
 }
 
+// The retry queue's bound per destination, in segments (protocol.md §0, §7).
+const RETRY_QUEUE_MAX = 64;
+
 export class Node {
   // config = { label, mesh, rootPublic, cert, idPrivate }
   constructor(config) {
@@ -216,7 +219,9 @@ export class Node {
       for (const p of q) {
         if (now < p.nextAt) { keep.push(p); continue; }
         const nh = this.table.nextHop(p.inner.to);
-        const delivered = nh ? this.#sendToLink(nh, p.inner) : false;
+        // A retry is a caller's send too, so it waits while its link is over the
+        // mark (D27) rather than adding to the backlog it is waiting on.
+        const delivered = nh && !this._overMark(nh) ? this.#sendToLink(nh, p.inner) : false;
         const expired = now - p.enqueuedAt > this.tun.retryMaxMs;
         if (delivered) continue;
         if (expired) {
@@ -237,16 +242,52 @@ export class Node {
     }
   }
 
-  // Queue an origin data message for later retry, bounded to 64 per
-  // destination. A no-op when retry is disabled (retryMaxMs === 0).
+  // Queue one origin data message (a single segment) for retry, under the same
+  // all-or-nothing rule as #enqueueRetryAll.
   #enqueueRetry(inner) {
-    if (this.tun.retryMaxMs <= 0) return;
-    const dest = String(inner.to).toLowerCase();
+    this.#enqueueRetryAll(String(inner.to), [inner]);
+  }
+
+  // Queue every segment of one message for retry, or none of them (D27): a
+  // message the queue cannot hold whole is refused at the door rather than kept
+  // in part, which the receiver could not tell from one still arriving. The
+  // bound (RETRY_QUEUE_MAX per destination) counts segments. A refusal is not
+  // silent: the origin's ack listeners get a synthesized nak{reason:"queue-full"}
+  // (never on the wire), as they get "expired" when a queued message runs out
+  // of lifetime. A no-op when retry is disabled (retryMaxMs === 0).
+  #enqueueRetryAll(to, segments) {
+    if (this.tun.retryMaxMs <= 0 || segments.length === 0) return;
+    const dest = to.toLowerCase();
     const q = this.pending.get(dest) || [];
-    if (q.length >= 64) return;
+    if (q.length + segments.length > RETRY_QUEUE_MAX) {
+      for (const cb of this.ackListeners) {
+        try {
+          cb({ type: 'nak', mid: segments[0].mid, hop: this.cfg.label, reason: 'queue-full',
+               to: this.cfg.label, from: this.cfg.label, ttl: message.DEFAULT_TTL });
+        } catch { /* listener errors are its own */ }
+      }
+      return;
+    }
     const now = nowMs();
-    q.push({ inner, enqueuedAt: now, nextAt: now + this.tun.retryBaseMs, delay: this.tun.retryBaseMs });
+    for (const inner of segments) {
+      q.push({ inner, enqueuedAt: now, nextAt: now + this.tun.retryBaseMs, delay: this.tun.retryBaseMs });
+    }
     this.pending.set(dest, q);
+  }
+
+  // Bytes handed to this link and not yet written to its socket: what the send
+  // mark (BONEMESH_SEND_HWM_BYTES) is measured against. The socket's own write
+  // buffer is that count. A test seam, by the leading underscore.
+  _unwritten(link) {
+    return link.socket.writableLength;
+  }
+
+  // Whether the link to label holds the send mark's worth of unwritten bytes
+  // (D27). No mark (0) and no link are both "not over".
+  _overMark(label) {
+    if (this.tun.sendHwmBytes <= 0) return false;
+    const link = this.links.get(label.toLowerCase());
+    return link !== undefined && this._unwritten(link) >= this.tun.sendHwmBytes;
   }
 
   // Seal and write directly on a link (rekey uses this so seal-then-swap is one
@@ -345,14 +386,25 @@ export class Node {
       return { mid, ok: false };
     }
     const nh = this.table.nextHop(to);
-    let ok = true;
-    for (const msg of segments) {
-      if (!nh || !this.#sendToLink(nh, msg)) {
-        this.#enqueueRetry(msg); // F2: retry when a route/link appears
-        ok = false;
-      }
+    // The send mark (D27, protocol.md §7) is decided once per MESSAGE, before any
+    // segment goes: while the next hop's link holds the mark's worth of unwritten
+    // bytes, none of the message goes to it -- the whole message waits in the
+    // retry queue instead (or nothing does, if the queue cannot hold all of it)
+    // and ok is false. A send never waits, and a message is never split across
+    // the mark: below it the whole message goes, so a link runs over the mark by
+    // at most one message.
+    if (!nh || this._overMark(nh)) {
+      this.#enqueueRetryAll(to, segments); // F2: retry when a route/link appears
+      return { mid, ok: false };
     }
-    return { mid, ok };
+    // A link that dies part-way through still takes the rest as one unit: every
+    // segment that did not go is queued together, or none is (D27).
+    const failed = segments.filter((msg) => !this.#sendToLink(nh, msg));
+    if (failed.length > 0) {
+      this.#enqueueRetryAll(to, failed);
+      return { mid, ok: false };
+    }
+    return { mid, ok: true };
   }
 
   #sendToLink(label, inner) {
@@ -616,6 +668,14 @@ export class Node {
     const nh = this.table.nextHop(msg.to);
     if (!nh) {
       this.#emitNak(msg.mid, from, 'no-route');
+      return;
+    }
+    if (this._overMark(nh)) {
+      // Relayed data is held to the same send mark as the origin's (D27):
+      // without it the bound held at the sender and not one hop on. The segment
+      // is dropped here and the origin told which onward link is backed up; the
+      // receiver sweeps the partial (chunk timeout).
+      this.#emitNakHop(msg.mid, from, nh, 'congested');
       return;
     }
     if (!this.#sendToLink(nh, { ...msg, ttl })) {

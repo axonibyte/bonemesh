@@ -19,6 +19,9 @@ final class Tunables
             'rekeyFrames'    => self::envInt('BONEMESH_REKEY_FRAMES', 65536),
             'rekeyTimeoutMs' => self::envInt('BONEMESH_REKEY_TIMEOUT_MS', 10000),
             'keylogPath'     => (string) (getenv('BONEMESH_KEYLOG') ?: ''),
+            // An app send waits in the retry queue while its link holds this many
+            // unwritten bytes (protocol.md §7, D27); 0 = no mark.
+            'sendHwm'        => self::envInt('BONEMESH_SEND_HWM_BYTES', 1048576),
         ];
     }
 

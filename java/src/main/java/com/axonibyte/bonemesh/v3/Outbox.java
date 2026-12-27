@@ -23,8 +23,10 @@ import java.util.ArrayDeque;
  * under the monitor and push here, which never blocks, so wire order is still
  * seal order; only this thread touches the socket's output, and reading never
  * waits for writing. This is how the JS and Python ports have always behaved --
- * their socket writes buffer rather than block -- and, like theirs, the queue is
- * unbounded.
+ * their socket writes buffer rather than block. The queue itself is unbounded;
+ * what bounds it is the send mark (D27, protocol.md &sect;7), which refuses a
+ * caller's next message while {@link #queuedBytes} is at or over
+ * BONEMESH_SEND_HWM_BYTES.
  */
 final class Outbox {
 
@@ -40,6 +42,11 @@ final class Outbox {
   private boolean closing; // no further pushes; close once drained
   private boolean dead;    // the writer has stopped; nothing more will be written
   private boolean finished;
+  private long queuedBytes; // pushed and not yet written, the frame being written included
+  // Test hook: the writer does nothing at all -- writes nothing, and does not
+  // react to a close -- so every push stays counted and the socket stays open.
+  // A stuck peer, without filling a kernel buffer to make one.
+  private boolean held;
 
   Outbox(Socket socket, OutputStream out, String name) {
     this.socket = socket;
@@ -57,6 +64,7 @@ final class Outbox {
    */
   synchronized boolean push(byte[] frame) {
     if(closing || dead) return false;
+    queuedBytes += frame.length;
     queue.addLast(frame);
     notifyAll();
     return true;
@@ -100,6 +108,7 @@ final class Outbox {
     synchronized(this) {
       dead = true;
       queue.clear();
+      queuedBytes = 0;
       notifyAll();
     }
     closeSocket();
@@ -116,6 +125,27 @@ final class Outbox {
     return closing;
   }
 
+  /**
+   * How many bytes are pushed and not yet written: what the send mark
+   * (BONEMESH_SEND_HWM_BYTES, D27) is measured against.
+   */
+  synchronized long queuedBytes() {
+    return queuedBytes;
+  }
+
+  /** Holds the writer (test hook; see {@code held}). */
+  synchronized void hold() {
+    held = true;
+  }
+
+  /**
+   * Makes every later push fail without touching the socket or the writer, as a
+   * writer that has just died would (test hook; use with {@link #hold}).
+   */
+  synchronized void failPushes() {
+    dead = true;
+  }
+
   /** How many frames are queued and not yet handed to the socket. */
   synchronized int queued() {
     return queue.size();
@@ -130,7 +160,7 @@ final class Outbox {
     for(;;) {
       byte[] next;
       synchronized(this) {
-        while(queue.isEmpty() && !closing && !dead) {
+        while(held || (queue.isEmpty() && !closing && !dead)) {
           try {
             wait();
           } catch(InterruptedException e) {
@@ -148,12 +178,16 @@ final class Outbox {
         } catch(IOException e) {
           ok = false;
         }
+        synchronized(this) {
+          queuedBytes -= next.length;
+        }
       }
       if(!ok) {
         closeSocket();
         synchronized(this) {
           dead = true;
           queue.clear();
+          queuedBytes = 0;
           finished = true;
           notifyAll();
         }

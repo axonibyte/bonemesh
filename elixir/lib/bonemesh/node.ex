@@ -107,7 +107,7 @@ defmodule Bonemesh.Node do
     # reports shutdown. It reproduced roughly one run in eight. Handing both messages
     # to the process that owns the socket needs no sleep and no kill.
     for {_peer, e} <- s.links do
-      Kernel.send(e.pid, {:send, Message.bye("shutdown")})
+      Kernel.send(e.pid, {:send, Message.bye("shutdown"), 0})
       Kernel.send(e.pid, :close_after_flush)
     end
 
@@ -239,7 +239,7 @@ defmodule Bonemesh.Node do
   def handle_cast({:add_ack_listener, pid}, s),
     do: {:noreply, %{s | ack_listeners: [pid | s.ack_listeners]}}
 
-  def handle_cast({:link_up, peer, pid}, s), do: {:noreply, register_link_pid(s, peer, pid, false)}
+  def handle_cast({:link_up, peer, pid, queued}, s), do: {:noreply, register_link_pid(s, peer, pid, false, queued)}
 
   # A link reports its rekey epoch advanced (F5); record it on the link entry so
   # tests and operators can observe rekeys. Pid-guarded against a stale link.
@@ -322,12 +322,12 @@ defmodule Bonemesh.Node do
         teardown(s, label, pid)
 
       s.tun.idle_ms > 0 and now - link.last_data > s.tun.idle_ms ->
-        Kernel.send(pid, {:send, Message.bye("idle")})
+        Kernel.send(pid, {:send, Message.bye("idle"), 0})
         teardown(s, label, pid)
 
       true ->
-        Kernel.send(pid, {:send, Message.probe(now)})
-        Kernel.send(pid, {:send, Message.disco(Routing.advertise_to(s.routing, label))})
+        Kernel.send(pid, {:send, Message.probe(now), 0})
+        Kernel.send(pid, {:send, Message.disco(Routing.advertise_to(s.routing, label)), 0})
         # F5: nudge the link to consider a rekey (only an initiator link acts).
         Kernel.send(pid, :maybe_rekey)
         s
@@ -419,6 +419,13 @@ defmodule Bonemesh.Node do
         next == nil ->
           emit_nak_hop(s, m["mid"], origin, s.label, "no-route")
 
+        # Relayed data is held to the same send mark as the origin's (D27):
+        # without it the bound held at the sender and not one hop on. The
+        # segment is dropped here and the origin told which onward link is
+        # backed up; the receiver sweeps the partial (chunk timeout).
+        over_mark?(s, next) ->
+          emit_nak_hop(s, m["mid"], origin, next, "congested")
+
         true ->
           {sent, s} = forward(s, Map.put(m, "ttl", ttl))
           # A dead next-hop link is named as the failing hop (F2/D4).
@@ -436,7 +443,33 @@ defmodule Bonemesh.Node do
     # arrive (§6.1, Bounds).
     case safe_split(mid, s.label, to, Message.default_ttl(), payload) do
       :error -> {false, mid, s}
-      {:ok, msgs} -> do_send_segments(s, mid, msgs)
+      {:ok, msgs} -> admit(s, to, mid, msgs)
+    end
+  end
+
+  # The send mark (protocol.md §7, D27) is decided once per MESSAGE, before any
+  # segment is handed on: while the next hop's link already holds the mark's
+  # worth of unwritten bytes, none of the message goes to it -- the whole message
+  # waits in the retry queue instead (or, with no room for all of it, nothing is
+  # queued and the origin is told) -- and the send reports false. A send never
+  # waits, and a message is never split across the mark: below it the whole
+  # message goes, so a link runs over the mark by at most one message.
+  defp admit(s, to, mid, msgs) do
+    next = Routing.next_hop(s.routing, to)
+
+    if next == nil or over_mark?(s, next) do
+      {false, mid, enqueue_retry_all(s, to, msgs)}
+    else
+      do_send_segments(s, mid, msgs)
+    end
+  end
+
+  # over_mark? reports whether the link to label holds the send mark's worth of
+  # unwritten bytes. No mark (0) and no link are both "not over".
+  defp over_mark?(s, label) do
+    case s.links[String.downcase(label)] do
+      %{queued: q} when s.tun.send_hwm > 0 -> :atomics.get(q, 1) >= s.tun.send_hwm
+      _ -> false
     end
   end
 
@@ -447,33 +480,49 @@ defmodule Bonemesh.Node do
   end
 
   defp do_send_segments(s, mid, msgs) do
-    {ok, s} =
-      Enum.reduce(msgs, {true, s}, fn m, {acc, st} ->
+    {failed, s} =
+      Enum.reduce(msgs, {[], s}, fn m, {acc, st} ->
         {sent, st} = forward(st, m)
-        # F2: a chunk that could not be handed to a next hop is queued for retry.
-        st = if sent, do: st, else: enqueue_retry(st, m)
-        {sent and acc, st}
+        {if(sent, do: acc, else: [m | acc]), st}
       end)
 
-    {ok, mid, s}
+    # F2: the segments that could not be handed to a next hop are queued for
+    # retry as one unit -- all of them or none (D27).
+    case Enum.reverse(failed) do
+      [] -> {true, mid, s}
+      [first | _] = rest -> {false, mid, enqueue_retry_all(s, first["to"], rest)}
+    end
   end
 
-  # enqueue_retry queues an origin data message for later retry, bounded to 64
-  # per destination. A no-op when retry is disabled (retry_max_ms == 0).
-  defp enqueue_retry(s, inner) do
-    if s.tun.retry_max_ms <= 0 do
-      s
-    else
-      key = String.downcase(inner["to"])
-      now = System.system_time(:millisecond)
-      q = Map.get(s.pending, key, [])
+  # The retry queue's bound per destination, counted in segments.
+  @retry_queue_max 64
 
-      if length(q) >= 64 do
+  # enqueue_retry_all queues every segment of one message for retry, or none of
+  # them: a message the queue cannot hold whole is refused at the door rather
+  # than kept in part, which the receiver could not tell from one still arriving
+  # (D27). A refusal is not silent: the ack listeners get a synthesized
+  # nak{reason:"queue-full"} (never on the wire), as they get "expired" when a
+  # queued message runs out of lifetime. A no-op when retry is disabled
+  # (retry_max_ms == 0).
+  defp enqueue_retry_all(s, to, msgs) do
+    key = String.downcase(to)
+    q = Map.get(s.pending, key, [])
+
+    cond do
+      s.tun.retry_max_ms <= 0 or msgs == [] ->
         s
-      else
-        entry = %{inner: inner, enqueued_at: now, next_at: now + s.tun.retry_base_ms, delay: s.tun.retry_base_ms}
-        %{s | pending: Map.put(s.pending, key, q ++ [entry])}
-      end
+
+      length(q) + length(msgs) > @retry_queue_max ->
+        deliver_ack(s, local_nak(s, hd(msgs), "queue-full"))
+
+      true ->
+        now = System.system_time(:millisecond)
+
+        entries =
+          for m <- msgs,
+              do: %{inner: m, enqueued_at: now, next_at: now + s.tun.retry_base_ms, delay: s.tun.retry_base_ms}
+
+        %{s | pending: Map.put(s.pending, key, q ++ entries)}
     end
   end
 
@@ -488,7 +537,14 @@ defmodule Bonemesh.Node do
           if now < e.next_at do
             {[e | keep], st}
           else
-            {sent, st} = forward(st, e.inner)
+            # A retry is a caller's send too, so it waits while its link is over
+            # the mark (D27) rather than adding to the backlog it is waiting on.
+            {sent, st} =
+              case Routing.next_hop(st.routing, e.inner["to"]) do
+                nil -> {false, st}
+                next -> if over_mark?(st, next), do: {false, st}, else: forward(st, e.inner)
+              end
+
             expired = now - e.enqueued_at > st.tun.retry_max_ms
 
             cond do
@@ -496,7 +552,7 @@ defmodule Bonemesh.Node do
                 {keep, st}
 
               expired ->
-                st = deliver_ack(st, expired_nak(st, e.inner))
+                st = deliver_ack(st, local_nak(st, e.inner, "expired"))
                 {keep, st}
 
               true ->
@@ -516,12 +572,13 @@ defmodule Bonemesh.Node do
     end)
   end
 
-  defp expired_nak(s, inner) do
+  # A nak this node reports to its own ack listeners (never on the wire).
+  defp local_nak(s, inner, reason) do
     %{
       "type" => "nak",
       "mid" => inner["mid"],
       "hop" => s.label,
-      "reason" => "expired",
+      "reason" => reason,
       "to" => s.label,
       "from" => s.label,
       "ttl" => Message.default_ttl()
@@ -595,8 +652,14 @@ defmodule Bonemesh.Node do
       nil ->
         {false, s}
 
-      %{pid: pid} = e ->
-        Kernel.send(pid, {:send, inner})
+      %{pid: pid, queued: q} = e ->
+        # Counted at hand-off, so the next send sees this backlog with no lag:
+        # the frame is not sealed yet, so its size is estimated here and the
+        # link replaces the estimate with the sealed frame's real byte size
+        # (D27). The mark is measured in bytes on the wire.
+        w = :erlang.external_size(inner)
+        :atomics.add(q, 1, w)
+        Kernel.send(pid, {:send, inner, w})
 
         s =
           if inner["type"] == "data",
@@ -608,8 +671,9 @@ defmodule Bonemesh.Node do
   end
 
   defp register_link(s, peer, socket, session) do
-    pid = start_link_process(self(), peer, socket, Transport.session(session), true, link_cfg(s), s.tun, session.h)
-    register_link_pid(s, peer, pid, true)
+    queued = :atomics.new(1, signed: true)
+    pid = start_link_process(self(), peer, socket, Transport.session(session), true, link_cfg(s), s.tun, session.h, queued)
+    register_link_pid(s, peer, pid, true, queued)
   end
 
   # The handshake inputs a link process needs to drive a rekey (F5).
@@ -619,7 +683,7 @@ defmodule Bonemesh.Node do
   # The caller must currently own the socket. The process carries its own link
   # state (transport session, rekey machine, seq counters) since only it sees
   # the per-direction sequence numbers the rekey trigger reads.
-  defp start_link_process(node, peer, socket, session, initiator, cfg, tun, h) do
+  defp start_link_process(node, peer, socket, session, initiator, cfg, tun, h, queued) do
     ls = %{
       node: node,
       peer: peer,
@@ -634,7 +698,8 @@ defmodule Bonemesh.Node do
       rekey_session: nil,
       rekey_started_at: 0,
       epoch: 0,
-      writer: nil
+      writer: nil,
+      queued: queued
     }
 
     pid =
@@ -645,7 +710,7 @@ defmodule Bonemesh.Node do
             write_keylog(0, initiator, session.send_key, session.receive_key, h, tun.keylog_path)
             GenServer.cast(node, {:link_th, peer, self(), th_prefix(h)})
             :inet.setopts(socket, active: :once)
-            link_loop(%{ls | writer: spawn(fn -> writer_loop(socket) end)})
+            link_loop(%{ls | writer: spawn(fn -> writer_loop(socket, queued) end)})
         end
       end)
 
@@ -654,7 +719,7 @@ defmodule Bonemesh.Node do
     pid
   end
 
-  defp register_link_pid(s, peer, pid, initiator) do
+  defp register_link_pid(s, peer, pid, initiator, queued) do
     key = String.downcase(peer)
     now = System.system_time(:millisecond)
     existing = s.links[key]
@@ -689,7 +754,8 @@ defmodule Bonemesh.Node do
         last_inbound: now,
         last_data: now,
         rekey_epoch: 0,
-        th: ""
+        th: "",
+        queued: queued
       }
 
       %{s | links: Map.put(s.links, key, entry), routing: Routing.observe_neighbor(s.routing, peer, 1)}
@@ -736,18 +802,18 @@ defmodule Bonemesh.Node do
             # end able to seal one last frame. Best effort; the close follows
             # either way.
             {carrier, _session} = Transport.seal(ls.session, Message.bye("protocol-error"))
-            Kernel.send(ls.writer, {:write, Frame.encode(carrier)})
+            hand_to_writer(ls, Frame.encode(carrier), 0)
             close_after_flush(ls)
             GenServer.cast(ls.node, {:link_down, ls.peer, self()})
         end
 
-      {:send, inner} ->
+      {:send, inner, w} ->
         # Seal here, so wire order is seal order, and hand the frame to the
         # writer rather than sending it from this process: a send that blocks on
         # a peer that has stopped reading must never stop this process reading,
         # or two such peers wedge each other for good (D26).
         {carrier, session} = Transport.seal(ls.session, inner)
-        Kernel.send(ls.writer, {:write, Frame.encode(carrier)})
+        hand_to_writer(ls, Frame.encode(carrier), w)
         link_loop(%{ls | session: session})
 
       {:writer_pid, from} ->
@@ -800,7 +866,7 @@ defmodule Bonemesh.Node do
         c = ls.cfg
         hs = Handshake.initiator(c.mesh, c.root_public, System.system_time(:second), c.cert, c.id_public, c.id_private)
         {m1, hs} = Handshake.write_message1(hs)
-        session = seal_send(ls.session, ls.writer, rekey_msg(Message.new_mid(), 1, m1))
+        session = seal_send(ls.session, ls, rekey_msg(Message.new_mid(), 1, m1))
         %{ls | session: session, rekey_hs: hs, rekey_started_at: now}
 
       true ->
@@ -816,7 +882,6 @@ defmodule Bonemesh.Node do
   defp handle_rekey(ls, %{"phase" => phase, "mid" => mid} = m) do
     body = if is_binary(m["body"]), do: Base.decode64!(m["body"]), else: <<>>
     c = ls.cfg
-    sock = ls.writer
 
     case phase do
       1 ->
@@ -824,7 +889,7 @@ defmodule Bonemesh.Node do
 
         case Handshake.read_message1_write_message2(hs, body) do
           {:ok, m2, hs} ->
-            session = seal_send(ls.session, sock, rekey_msg(mid, 2, m2))
+            session = seal_send(ls.session, ls, rekey_msg(mid, 2, m2))
             %{ls | session: session, rekey_hs: hs, rekey_started_at: System.system_time(:millisecond)}
 
           {:error, _} ->
@@ -838,7 +903,7 @@ defmodule Bonemesh.Node do
           case Handshake.read_message2_write_message3(ls.rekey_hs, body) do
             {:ok, m3, hs} ->
               new = Handshake.session(hs)
-              session = seal_send(ls.session, sock, rekey_msg(mid, 3, m3))
+              session = seal_send(ls.session, ls, rekey_msg(mid, 3, m3))
               session = Transport.swap_send(session, new.send_key)
               %{ls | session: session, rekey_session: new, rekey_hs: nil}
 
@@ -856,7 +921,7 @@ defmodule Bonemesh.Node do
               new = Handshake.session(hs)
               # The phase-3 frame we just opened was the last old-key inbound.
               session = Transport.swap_receive(ls.session, new.receive_key)
-              session = seal_send(session, sock, rekey_msg(mid, 4, nil))
+              session = seal_send(session, ls, rekey_msg(mid, 4, nil))
               session = Transport.swap_send(session, new.send_key)
               write_keylog(ls.epoch + 1, ls.initiator, new.send_key, new.receive_key, new.h, ls.tun.keylog_path)
               report_epoch(ls, ls.epoch + 1)
@@ -893,10 +958,21 @@ defmodule Bonemesh.Node do
 
   # Seals a frame and queues it on the link's writer, returning the advanced
   # session.
-  defp seal_send(session, writer, inner) do
+  defp seal_send(session, ls, inner) do
     {carrier, session} = Transport.seal(session, inner)
-    Kernel.send(writer, {:write, Frame.encode(carrier)})
+    hand_to_writer(ls, Frame.encode(carrier), 0)
     session
+  end
+
+  # Queues a sealed frame on the link's writer and counts it at its real size
+  # on the wire (D27). `estimate` is what the node already added for it at
+  # hand-off (0 for a frame the link made itself), so the count moves by the
+  # difference and ends at exactly byte_size(frame) -- which is what the
+  # writer takes off once :gen_tcp.send returns.
+  defp hand_to_writer(ls, frame, estimate) do
+    n = byte_size(frame)
+    :atomics.add(ls.queued, 1, n - estimate)
+    Kernel.send(ls.writer, {:write, frame, n})
   end
 
   # How long a deliberate close waits for queued frames to reach a peer that has
@@ -907,12 +983,25 @@ defmodule Bonemesh.Node do
   # mailbox is the outbound queue -- unbounded, as the JS and Python ports' socket
   # buffers always were -- so the link process never blocks on a send and always
   # goes back to reading. On a failed send it closes the socket and stops.
-  defp writer_loop(socket) do
+  #
+  # `queued` counts the bytes handed to this link and not yet written (D27):
+  # each frame is counted at its sealed, encoded size (hand_to_writer), and
+  # this process takes that same size off once :gen_tcp.send returns. Frames
+  # the link makes itself (rekey, bye) are counted too; the mark only ever
+  # refuses application sends and relayed data, never control.
+  defp writer_loop(socket, queued) do
     receive do
-      {:write, bytes} ->
-        case :gen_tcp.send(socket, bytes) do
-          :ok -> writer_loop(socket)
-          {:error, _} -> :gen_tcp.close(socket)
+      {:write, bytes, w} ->
+        result = :gen_tcp.send(socket, bytes)
+        :atomics.sub(queued, 1, w)
+
+        case result do
+          :ok ->
+            writer_loop(socket, queued)
+
+          {:error, _} ->
+            :atomics.put(queued, 1, 0)
+            :gen_tcp.close(socket)
         end
 
       :close_after_flush ->
@@ -920,7 +1009,7 @@ defmodule Bonemesh.Node do
         :gen_tcp.close(socket)
 
       _ ->
-        writer_loop(socket)
+        writer_loop(socket, queued)
     end
   end
 
@@ -1016,8 +1105,9 @@ defmodule Bonemesh.Node do
          {:ok, hs} <- Handshake.read_message3(hs, m3) do
       session = Handshake.session(hs)
       peer = session.peer_cert["label"]
-      link = start_link_process(node, peer, socket, Transport.session(session), false, link_cfg(s), s.tun, session.h)
-      GenServer.cast(node, {:link_up, peer, link})
+      queued = :atomics.new(1, signed: true)
+      link = start_link_process(node, peer, socket, Transport.session(session), false, link_cfg(s), s.tun, session.h, queued)
+      GenServer.cast(node, {:link_up, peer, link, queued})
     else
       _ -> :gen_tcp.close(socket)
     end
@@ -1097,7 +1187,10 @@ defmodule Bonemesh.Node do
       rekey_ms: env_int("BONEMESH_REKEY_MS", 3_600_000),
       rekey_frames: env_int("BONEMESH_REKEY_FRAMES", 65_536),
       rekey_timeout_ms: env_int("BONEMESH_REKEY_TIMEOUT_MS", 10_000),
-      keylog_path: System.get_env("BONEMESH_KEYLOG", "")
+      keylog_path: System.get_env("BONEMESH_KEYLOG", ""),
+      # An app send waits in the retry queue while its link holds this many
+      # unwritten bytes (protocol.md §7, D27); 0 = no mark.
+      send_hwm: env_int("BONEMESH_SEND_HWM_BYTES", 1_048_576)
     }
   end
 

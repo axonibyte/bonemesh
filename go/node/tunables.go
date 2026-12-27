@@ -18,6 +18,7 @@ type tunables struct {
 	rekeyFrames    int64  // rekey when either direction's seq reaches this
 	rekeyTimeoutMS int64  // abandon an in-flight rekey (keep old keys)
 	keylogPath     string // key-log file; empty disables (security.md §8)
+	sendHWM        int64  // an app send waits in the retry queue while its link holds this many bytes; 0 = no mark
 }
 
 func loadTunables() tunables {
@@ -31,6 +32,7 @@ func loadTunables() tunables {
 		rekeyFrames:    envInt64("BONEMESH_REKEY_FRAMES", 65536),
 		rekeyTimeoutMS: envInt64("BONEMESH_REKEY_TIMEOUT_MS", 10000),
 		keylogPath:     os.Getenv("BONEMESH_KEYLOG"),
+		sendHWM:        envInt64("BONEMESH_SEND_HWM_BYTES", 1<<20),
 	}
 }
 
