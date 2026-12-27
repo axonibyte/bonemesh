@@ -85,6 +85,31 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   Within a single version there is no such caveat: the 49-cell interop matrix sends
   96 KB in every pair.
 
+## Notes for 3.3.3
+
+- **Nothing on the wire changed.** `v` stays 3, no pinned vector moves, and a
+  mixed 3.3.2/3.3.3 mesh speaks the same protocol; the interop matrix and every
+  interop tier pass unchanged.
+
+- **A link no longer wedges when both of its ends send hard at once (D26).** In
+  Go, Rust, Java and Elixir a send could block on a full socket while holding
+  what the read side needed, and two such peers stopped draining each other for
+  good; PHP stalled for 5 s and then tore a frame. Every port now queues
+  outbound frames and writes them from somewhere other than the reader. Upgrade
+  both ends of a busy link: a 3.3.2 end can still wedge its half.
+
+- **Sending no longer pushes back.** A send used to block while the peer was
+  slow to read; it now queues and returns at once, as it always did in JS and
+  Python. The queue is unbounded, so a sender that must not outrun a slow peer
+  should pace itself on acks (`SendM` and the ack listener) rather than on the
+  send call.
+
+- **Closing delivers what is queued, for at most 5 s.** A bye, kill, or idle or
+  probe-timeout teardown writes what is already queued before the socket goes,
+  and gives up after 5000 ms if the peer never reads -- the bound JS has had
+  since D23, now in every port (Python's close had no limit at all). A link that
+  lost a dial tiebreak or was displaced still closes at once.
+
 ## Notes for 3.3.2
 
 - **Nothing on the wire changed, and no implementation's behaviour changed.** `v`

@@ -7,7 +7,7 @@ defmodule Bonemesh.MixProject do
   def project do
     [
       app: :bonemesh,
-      version: "3.3.2",
+      version: "3.3.3",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: []
