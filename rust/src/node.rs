@@ -127,14 +127,14 @@ fn load_tunables() -> Tunables {
 // running test reads when it builds a node.
 fn send_hwm_from(lookup: &dyn Fn(&str) -> Option<String>) -> i64 {
     match lookup("BONEMESH_SEND_HWM_BYTES") {
-        Some(v) => v.parse().unwrap_or(1 << 20),
+        Some(v) => crate::tunable::parse(&v).unwrap_or(1 << 20),
         None => 1 << 20,
     }
 }
 
 fn env_i64(name: &str, fallback: i64) -> i64 {
     match std::env::var(name) {
-        Ok(v) => v.parse().unwrap_or(fallback),
+        Ok(v) => crate::tunable::parse(&v).unwrap_or(fallback),
         Err(_) => fallback,
     }
 }
@@ -1423,6 +1423,10 @@ mod lifecycle_tests {
         std::env::set_var("BONEMESH_PROBE_TIMEOUT_MS", "1234");
         let t = load_tunables();
         assert_eq!(t.probe_timeout_ms, 1234, "env override ignored");
+        // The node reads through the strict parser (protocol.md §0,
+        // spec/corpus/tunables.json): str::parse alone would take "+1234".
+        std::env::set_var("BONEMESH_PROBE_TIMEOUT_MS", "+1234");
+        assert_eq!(load_tunables().probe_timeout_ms, 15000, "a leading '+' was read");
         std::env::set_var("BONEMESH_PROBE_TIMEOUT_MS", "garbage");
         assert_eq!(load_tunables().probe_timeout_ms, 15000, "unparseable env did not fall back");
         std::env::remove_var("BONEMESH_PROBE_TIMEOUT_MS");
@@ -1438,6 +1442,7 @@ mod lifecycle_tests {
         let env = |v: &'static str| move |n: &str| (n == "BONEMESH_SEND_HWM_BYTES").then(|| v.to_string());
         assert_eq!(send_hwm_from(&env("4096")), 4096, "BONEMESH_SEND_HWM_BYTES override ignored");
         assert_eq!(send_hwm_from(&env("4k")), 1048576, "unparseable mark did not fall back");
+        assert_eq!(send_hwm_from(&env("+4096")), 1048576, "a leading '+' on the mark was read");
     }
 
     // F1: on a dial collision both ends keep the session initiated by the

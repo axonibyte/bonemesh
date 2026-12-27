@@ -1,0 +1,157 @@
+{
+ "description": "Operational tunable values (protocol.md section 0): BONEMESH_* environment values are read strictly -- an optional minus sign, then one or more ASCII digits 0-9, and nothing else, with a value that fits a signed 64-bit integer. Anything else is ignored and the tunable's default used, never partially parsed. A conforming implementation must, for each case, either accept the input and read exactly `value` (a decimal string, since 64-bit values exceed some JSON readers' exact range), or reject it (`valid: false`), falling back to the default.\n\nWhat this family uniquely proves: that all seven implementations draw the line in the SAME place. Before 3.3.4 each mirrored the rule by hand and they disagreed -- Go, Rust, Elixir and Java read '+12' as 12 while Python, PHP and JS refused it; Java trimmed surrounding whitespace and accepted non-ASCII digits; Python, JS, PHP and Elixir read values past the 64-bit range (unbounded, as a lossy float, saturated, unbounded). An operator's one value meant different things on different nodes, which is what the rule exists to prevent.",
+ "cases": [
+  {
+   "input": "0",
+   "valid": true,
+   "value": "0",
+   "why": "zero"
+  },
+  {
+   "input": "1200",
+   "valid": true,
+   "value": "1200",
+   "why": "plain"
+  },
+  {
+   "input": "-1",
+   "valid": true,
+   "value": "-1",
+   "why": "a minus sign is allowed"
+  },
+  {
+   "input": "-0",
+   "valid": true,
+   "value": "0",
+   "why": "negative zero is zero"
+  },
+  {
+   "input": "007",
+   "valid": true,
+   "value": "7",
+   "why": "leading zeros are decimal, not octal"
+  },
+  {
+   "input": "9223372036854775807",
+   "valid": true,
+   "value": "9223372036854775807",
+   "why": "the signed 64-bit maximum"
+  },
+  {
+   "input": "-9223372036854775808",
+   "valid": true,
+   "value": "-9223372036854775808",
+   "why": "the signed 64-bit minimum"
+  },
+  {
+   "input": "",
+   "valid": false,
+   "why": "empty: unset"
+  },
+  {
+   "input": "+12",
+   "valid": false,
+   "why": "a plus sign is not part of the rule"
+  },
+  {
+   "input": "-",
+   "valid": false,
+   "why": "a sign with no digits"
+  },
+  {
+   "input": "+",
+   "valid": false,
+   "why": "a sign with no digits"
+  },
+  {
+   "input": "--1",
+   "valid": false,
+   "why": "two signs"
+  },
+  {
+   "input": " 12",
+   "valid": false,
+   "why": "leading whitespace"
+  },
+  {
+   "input": "12 ",
+   "valid": false,
+   "why": "trailing whitespace"
+  },
+  {
+   "input": "\t12",
+   "valid": false,
+   "why": "leading tab"
+  },
+  {
+   "input": "12\n",
+   "valid": false,
+   "why": "trailing newline (a regex `$` matches before it in several languages)"
+  },
+  {
+   "input": "\n12",
+   "valid": false,
+   "why": "leading newline"
+  },
+  {
+   "input": "1_000",
+   "valid": false,
+   "why": "digit separator"
+  },
+  {
+   "input": "1,000",
+   "valid": false,
+   "why": "thousands separator"
+  },
+  {
+   "input": "12abc",
+   "valid": false,
+   "why": "trailing text"
+  },
+  {
+   "input": "abc",
+   "valid": false,
+   "why": "no digits"
+  },
+  {
+   "input": "1.5",
+   "valid": false,
+   "why": "a decimal point"
+  },
+  {
+   "input": "1e3",
+   "valid": false,
+   "why": "an exponent"
+  },
+  {
+   "input": "0x10",
+   "valid": false,
+   "why": "a hex prefix"
+  },
+  {
+   "input": "\u0663",
+   "valid": false,
+   "why": "ARABIC-INDIC DIGIT THREE: a digit, but not ASCII"
+  },
+  {
+   "input": "\uff11\uff12",
+   "valid": false,
+   "why": "FULLWIDTH DIGITS ONE TWO"
+  },
+  {
+   "input": "9223372036854775808",
+   "valid": false,
+   "why": "one past the signed 64-bit maximum"
+  },
+  {
+   "input": "-9223372036854775809",
+   "valid": false,
+   "why": "one past the signed 64-bit minimum"
+  },
+  {
+   "input": "99999999999999999999999",
+   "valid": false,
+   "why": "far past the 64-bit range"
+  }
+ ]
+}

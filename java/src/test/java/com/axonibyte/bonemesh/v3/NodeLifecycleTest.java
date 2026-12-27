@@ -293,6 +293,10 @@ public final class NodeLifecycleTest {
         "BONEMESH_SEND_HWM_BYTES override ignored");
     assertTrue(Tunables.sendHwmFrom(n -> "BONEMESH_SEND_HWM_BYTES".equals(n) ? "4k" : null) == 1048576L,
         "an unparseable mark did not fall back to the default");
+    // The node reads through the strict parser (protocol.md §0,
+    // spec/corpus/tunables.json): Long.parseLong alone would take "+4096".
+    assertTrue(Tunables.sendHwmFrom(n -> "BONEMESH_SEND_HWM_BYTES".equals(n) ? "+4096" : null) == 1048576L,
+        "a leading '+' on the mark was read");
   }
 
   private static final String MID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; // 32 hex

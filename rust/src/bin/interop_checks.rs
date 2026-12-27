@@ -10,10 +10,13 @@ use base64::Engine;
 use bonemesh::chunk;
 use bonemesh::frame::{self, Verdict};
 use bonemesh::message;
+use bonemesh::tunable;
 use serde_json::Value;
 
 fn main() {
-    let mode = std::env::args().nth(1).expect("mode: framing|messages|chunk");
+    let mode = std::env::args()
+        .nth(1)
+        .expect("mode: framing|messages|chunk|tunables");
     let path = std::env::args().nth(2).expect("corpus path");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
 
@@ -21,6 +24,7 @@ fn main() {
         "framing" => check_framing(&doc),
         "messages" => check_messages(&doc),
         "chunk" => check_chunk(&doc),
+        "tunables" => check_tunables(&doc),
         other => {
             eprintln!("unknown mode: {other}");
             exit(2);
@@ -165,4 +169,40 @@ fn report(name: &str, ok: bool, fails: &mut usize) {
         println!("FAIL {name}");
         *fails += 1;
     }
+}
+
+/// Verifies the strict `BONEMESH_*` value reading against the shared corpus
+/// (spec/corpus/tunables.json): a valid case reads exactly its value, an
+/// invalid one is refused.
+fn check_tunables(doc: &Value) -> usize {
+    let cases = doc["cases"].as_array().cloned().unwrap_or_default();
+    if cases.is_empty() {
+        println!("FAIL tunables: corpus has no cases");
+        return 1;
+    }
+    let mut fails = 0;
+    for c in &cases {
+        let input = c["input"].as_str().unwrap();
+        let valid = c["valid"].as_bool().unwrap();
+        match (valid, tunable::parse(input)) {
+            (true, None) => {
+                println!("FAIL tunables {input:?}: refused, want {}", c["value"]);
+                fails += 1;
+            }
+            (true, Some(v)) if Some(v.to_string().as_str()) != c["value"].as_str() => {
+                println!("FAIL tunables {input:?}: read {v}, want {}", c["value"]);
+                fails += 1;
+            }
+            (false, Some(v)) => {
+                println!(
+                    "FAIL tunables {input:?}: accepted as {v}, want refused ({})",
+                    c["why"]
+                );
+                fails += 1;
+            }
+            _ => {}
+        }
+    }
+    println!("tunables: {} cases checked, {fails} failed", cases.len());
+    fails
 }

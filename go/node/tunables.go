@@ -2,7 +2,8 @@ package node
 
 import (
 	"os"
-	"strconv"
+
+	"forge.axonibyte.com/axonibyte/bonemesh/go/v3/internal/tunable"
 )
 
 // tunables are the node's operational knobs (protocol.md §0): local behavior,
@@ -37,13 +38,9 @@ func loadTunables() tunables {
 }
 
 func envInt64(name string, fallback int64) int64 {
-	v := os.Getenv(name)
-	if v == "" {
-		return fallback
-	}
-	i, err := strconv.ParseInt(v, 10, 64)
-	if err != nil {
-		return fallback
+	i, ok := tunable.Parse(os.Getenv(name))
+	if !ok {
+		return fallback // unset, empty or malformed: the default (protocol.md §0)
 	}
 	return i
 }

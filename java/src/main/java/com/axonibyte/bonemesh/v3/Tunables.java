@@ -130,11 +130,33 @@ final class Tunables {
   }
 
   private static long parseLong(String v, long fallback) {
-    if(v == null || v.isEmpty()) return fallback;
+    Long parsed = parse(v);
+    return parsed == null ? fallback : parsed;
+  }
+
+  /**
+   * Reads a BONEMESH_* integer value the one way protocol.md &sect;0 allows: an
+   * optional minus sign, then one or more ASCII digits 0-9, and nothing else,
+   * with a value that fits a {@code long}. Anything else -- including what
+   * {@link Long#parseLong} alone would take: a leading '+' and non-ASCII digits
+   * -- is refused, and surrounding whitespace is not trimmed. Package-visible
+   * for {@link TunablesCheck}; spec/corpus/tunables.json pins the cases.
+   *
+   * @param v the raw value, possibly {@code null}
+   * @return the value, or {@code null} if it is unset or malformed
+   */
+  static Long parse(String v) {
+    if(v == null) return null;
+    int start = v.startsWith("-") ? 1 : 0;
+    if(start == v.length()) return null;
+    for(int i = start; i < v.length(); i++) {
+      char c = v.charAt(i);
+      if(c < '0' || c > '9') return null;
+    }
     try {
-      return Long.parseLong(v.trim());
+      return Long.parseLong(v);
     } catch(NumberFormatException e) {
-      return fallback;
+      return null; // out of the signed 64-bit range
     }
   }
 }

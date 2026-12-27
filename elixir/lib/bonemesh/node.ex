@@ -1194,15 +1194,5 @@ defmodule Bonemesh.Node do
     }
   end
 
-  defp env_int(name, fallback) do
-    case System.get_env(name) do
-      nil -> fallback
-      "" -> fallback
-      v ->
-        case Integer.parse(v) do
-          {n, ""} -> n
-          _ -> fallback
-        end
-    end
-  end
+  defp env_int(name, fallback), do: Bonemesh.Tunable.env(name, fallback)
 end

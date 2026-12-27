@@ -52,8 +52,10 @@ assume anything about them: `BONEMESH_PROBE_TIMEOUT_MS` (15000), `BONEMESH_IDLE_
 (3600000 / 65536 / 10000), and `BONEMESH_KEYLOG` (unset = off). 3.3.4 adds
 `BONEMESH_SEND_HWM_BYTES` (1048576; 0 = no mark), the per-link send mark of §7.
 
-A tunable's value is read strictly: an optional sign followed by decimal digits and
-nothing else. Anything else — trailing text, digit separators, surrounding
+A tunable's value is read strictly: an optional minus sign, then one or more ASCII
+digits `0`-`9`, and nothing else, with a value that fits a signed 64-bit integer
+(`spec/corpus/tunables.json` pins the cases). A leading `+`, a digit outside ASCII,
+and a value outside that range are refused like any other malformed value. Anything else — trailing text, digit separators, surrounding
 whitespace — is ignored and the default used, rather than partially parsed. Two
 implementations were lenient in different directions (one read `12abc` as 12, the
 other read `1_000` as 1000), which is the kind of difference that makes an

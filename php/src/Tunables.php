@@ -28,12 +28,36 @@ final class Tunables
     private static function envInt(string $name, int $fallback): int
     {
         $v = getenv($name);
-        if ($v === false || $v === '') {
+        if ($v === false) {
             return $fallback;
         }
-        // Accept only a well-formed integer; anything else falls back.
-        if (preg_match('/^-?\d+$/', $v) !== 1) {
-            return $fallback;
+        return self::parse($v) ?? $fallback;
+    }
+
+    /**
+     * How a BONEMESH_* integer tunable's value is read (protocol.md §0; the cases
+     * are pinned by spec/corpus/tunables.json): an optional minus sign, then one
+     * or more ASCII digits 0-9, and nothing else, with a value that fits a signed
+     * 64-bit integer. Null means refused, so the caller uses the default.
+     *
+     * Not API: public only so the corpus checker (bin/interop_checks.php) can
+     * reach it. Before 3.3.4 the pattern ended in `$`, which also matches before
+     * a trailing newline, and an `(int)` cast saturates a value past
+     * PHP_INT_MAX, so "12\n" read 12 and an out-of-range value read the maximum.
+     */
+    public static function parse(string $v): ?int
+    {
+        // \A and \z, not ^ and $; no /u, so [0-9] is these ten bytes only.
+        if (preg_match('/\A-?[0-9]+\z/', $v) !== 1) {
+            return null;
+        }
+        $neg = $v[0] === '-';
+        $digits = ltrim($neg ? substr($v, 1) : $v, '0');
+        // Compared as digit strings, because the int cast is what saturates.
+        $limit = $neg ? '9223372036854775808' : '9223372036854775807';
+        if (strlen($digits) > strlen($limit)
+            || (strlen($digits) === strlen($limit) && strcmp($digits, $limit) > 0)) {
+            return null;
         }
         return (int) $v;
     }

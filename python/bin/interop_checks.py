@@ -11,6 +11,7 @@
     interop_checks framing  <framing.json>
     interop_checks messages <messages.json>
     interop_checks chunk    <chunk.json>
+    interop_checks tunables <tunables.json>
 
 Prints PASS/FAIL per case and exits non-zero on any mismatch. Invoked by
 interop/check-framing-python.sh and interop/check-messages-python.sh.
@@ -23,6 +24,7 @@ import sys
 from bonemesh import chunk as chunkmod
 from bonemesh.frame import HANDSHAKE_CAP, TRANSPORT_CAP, classify
 from bonemesh.message import validate
+from bonemesh.tunables import parse_int
 
 CAPS = {"handshake": HANDSHAKE_CAP, "transport": TRANSPORT_CAP}
 
@@ -163,10 +165,40 @@ def run_chunk(path: str) -> int:
     return 0
 
 
+def run_tunables(path: str) -> int:
+    """Checks strict tunable reading against spec/corpus/tunables.json: every valid
+    input reads exactly the pinned value (compared as a decimal string, since the
+    corpus carries 64-bit values as strings), and every invalid one is refused."""
+    with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    cases = doc.get("cases") or []
+    if not cases:
+        print("corpus has no tunables cases", file=sys.stderr)
+        return 1
+    failures = 0
+    for case in cases:
+        got = parse_int(case["input"])
+        if case["valid"]:
+            ok = got is not None and str(got) == case["value"]
+            detail = f"read {got!r}, want {case['value']}"
+        else:
+            ok = got is None
+            detail = f"accepted as {got!r}"
+        if not ok:
+            print(f"FAIL {case['input']!r} ({case['why']}): {detail}")
+            failures += 1
+    if failures:
+        print(f"{failures} of {len(cases)} tunables case(s) disagreed", file=sys.stderr)
+        return 1
+    print(f"tunables: all {len(cases)} cases agree")
+    return 0
+
+
 def main() -> int:
-    runners = {"framing": run_framing, "messages": run_messages, "chunk": run_chunk}
+    runners = {"framing": run_framing, "messages": run_messages, "chunk": run_chunk,
+               "tunables": run_tunables}
     if len(sys.argv) != 3 or sys.argv[1] not in runners:
-        print("usage: interop_checks <framing|messages|chunk> <corpus.json>", file=sys.stderr)
+        print("usage: interop_checks <framing|messages|chunk|tunables> <corpus.json>", file=sys.stderr)
         return 2
     return runners[sys.argv[1]](sys.argv[2])
 

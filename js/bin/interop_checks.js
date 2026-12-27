@@ -15,10 +15,11 @@ import {
   MAX_CONCURRENT_REASSEMBLIES,
   REASSEMBLY_TIMEOUT_MILLIS,
 } from '../src/chunk.js';
+import { parseTunableInt } from '../src/tunables.js';
 
 const [mode, path] = process.argv.slice(2);
 if (!mode || !path) {
-  process.stderr.write('usage: interop_checks <framing|messages|chunk> <corpus.json>\n');
+  process.stderr.write('usage: interop_checks <framing|messages|chunk|tunables> <corpus.json>\n');
   process.exit(2);
 }
 const doc = JSON.parse(fs.readFileSync(path, 'utf8'));
@@ -92,6 +93,24 @@ if (mode === 'framing') {
     report(`${c.name}${detail}`, ok);
   }
   if (failures === 0) console.log('splitting agrees with every pinned constant and cut position');
+} else if (mode === 'tunables') {
+  // Strict tunable reading against spec/corpus/tunables.json: every valid input
+  // reads exactly the pinned value, compared as a decimal string so 64-bit
+  // values are compared exactly, and every invalid one is refused. This checks
+  // the exact (BigInt) reading; the node then holds it as a Number (tunables.js).
+  if (!doc.cases || doc.cases.length === 0) {
+    process.stderr.write('corpus has no tunables cases\n');
+    process.exit(1);
+  }
+  for (const c of doc.cases) {
+    const got = parseTunableInt(c.input);
+    const ok = c.valid ? got !== null && got.toString() === c.value : got === null;
+    if (!ok) {
+      const detail = c.valid ? `read ${got}, want ${c.value}` : `accepted as ${got}`;
+      report(`${JSON.stringify(c.input)} (${c.why}): ${detail}`, false);
+    }
+  }
+  if (failures === 0) console.log(`tunables: all ${doc.cases.length} cases agree`);
 } else {
   process.stderr.write(`unknown mode: ${mode}\n`);
   process.exit(2);

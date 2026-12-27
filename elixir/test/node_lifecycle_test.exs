@@ -162,6 +162,12 @@ defmodule Bonemesh.NodeLifecycleTest do
     System.put_env("BONEMESH_PROBE_TIMEOUT_MS", "1234")
     override = start_node(ctx, "self2")
     assert :sys.get_state(override).tun.probe_timeout_ms == 1234, "env override ignored"
+
+    # A value the corpus refuses (spec/corpus/tunables.json) falls back through
+    # the node's own path, not only through Bonemesh.Tunable called directly.
+    System.put_env("BONEMESH_PROBE_TIMEOUT_MS", "+12")
+    refused = start_node(ctx, "self3")
+    assert :sys.get_state(refused).tun.probe_timeout_ms == 15_000, "\"+12\" was read by the node"
     System.delete_env("BONEMESH_PROBE_TIMEOUT_MS")
   end
 

@@ -13,7 +13,7 @@ use Bonemesh\Message;
 $mode = $argv[1] ?? '';
 $path = $argv[2] ?? '';
 if ($mode === '' || $path === '') {
-    fwrite(STDERR, "usage: interop_checks <framing|messages|chunk> <corpus.json>\n");
+    fwrite(STDERR, "usage: interop_checks <framing|messages|chunk|tunables> <corpus.json>\n");
     exit(2);
 }
 $doc = json_decode(file_get_contents($path), true);
@@ -99,6 +99,28 @@ if ($mode === 'framing') {
     if ($failures === 0) {
         echo "splitting agrees with every pinned constant and cut position\n";
     }
+} elseif ($mode === 'tunables') {
+    // Strict tunable reading (spec/corpus/tunables.json): every accepted input
+    // reads exactly the pinned value and every near miss is refused, so all
+    // seven implementations draw the line in the same place.
+    $cases = $doc['cases'] ?? [];
+    if ($cases === []) {
+        fwrite(STDERR, "corpus declares no tunable cases\n");
+        exit(1);
+    }
+    $failures = 0;
+    foreach ($cases as $c) {
+        $got = \Bonemesh\Tunables::parse((string) $c['input']);
+        $ok = $c['valid'] ? ($got !== null && (string) $got === $c['value']) : $got === null;
+        if (!$ok) {
+            $failures++;
+            $want = $c['valid'] ? $c['value'] : 'refused';
+            echo 'FAIL ' . json_encode($c['input']) . " ({$c['why']}): want $want, got "
+                . ($got === null ? 'refused' : (string) $got) . "\n";
+        }
+    }
+    echo 'tunables: ' . (count($cases) - $failures) . '/' . count($cases) . " cases agree with the corpus\n";
+    exit($failures > 0 ? 1 : 0);
 } else {
     fwrite(STDERR, "unknown mode: $mode\n");
     exit(2);

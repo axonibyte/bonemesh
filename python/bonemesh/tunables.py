@@ -13,18 +13,33 @@ import os
 from dataclasses import dataclass
 
 
-# An optional sign then decimal digits, and nothing else (protocol.md section 0).
-_INT = re.compile(r"^-?[0-9]+$")
+# An optional minus sign, then one or more ASCII digits, and nothing else
+# (protocol.md section 0, spec/corpus/tunables.json). [0-9] rather than \d, which
+# matches any Unicode digit; fullmatch rather than match with "$", which also
+# matches just before a trailing newline, so "12\n" passed and int() read it as 12.
+_INT = re.compile(r"-?[0-9]+")
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def parse_int(raw: str | None) -> int | None:
+    """Read one tunable value strictly, or None if it is not one.
+
+    The value must also fit a signed 64-bit integer: Python's int is unbounded, so
+    without the range check this port read values every other port refused.
+    """
+    if raw is None or not _INT.fullmatch(raw):
+        return None
+    # int() accepts digit separators and surrounding whitespace -- int("1_000") is
+    # 1000 and int(" 12 ") is 12 -- so the pattern above decides, not int().
+    v = int(raw, 10)
+    if v < _I64_MIN or v > _I64_MAX:
+        return None
+    return v
 
 
 def _env_int(name: str, fallback: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not _INT.match(raw):
-        return fallback
-    # int() accepts digit separators and surrounding whitespace -- int("1_000") is
-    # 1000 and int(" 12 ") is 12 -- so the pattern above decides, not int(). The
-    # other ports were lenient in the other direction, reading "12abc" as 12.
-    return int(raw, 10)
+    v = parse_int(os.environ.get(name))
+    return fallback if v is None else v
 
 
 @dataclass(frozen=True)

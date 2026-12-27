@@ -2,16 +2,31 @@
 // contract, read once from the environment at node start. Two nodes with
 // different values still interoperate.
 
-// An optional sign then decimal digits, and nothing else (protocol.md §0).
+// An optional minus sign, then one or more ASCII digits, and nothing else
+// (protocol.md §0, spec/corpus/tunables.json). No `m` flag, so `$` is the end
+// of the string and a trailing newline is refused.
 const INT = /^-?[0-9]+$/;
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+
+// Reads one tunable value strictly: the exact value as a BigInt, or null if the
+// input is not one. The value must fit a signed 64-bit integer, as in every
+// other port; before 3.3.4 this port read any length of digits as a lossy Number.
+export function parseTunableInt(v) {
+  if (typeof v !== 'string' || !INT.test(v)) return null;
+  const n = BigInt(v);
+  return n < I64_MIN || n > I64_MAX ? null : n;
+}
 
 function envInt(name, fallback) {
-  const v = process.env[name];
-  if (v === undefined || !INT.test(v)) return fallback;
-  // Number.parseInt stops at the first non-digit, so it read 'BONEMESH_IDLE_MS=12abc'
-  // as 12 and '1_000' as 1 -- partially parsing an operator's typo rather than
-  // ignoring it. The pattern decides; parseInt only converts what it accepted.
-  return Number.parseInt(v, 10);
+  const n = parseTunableInt(process.env[name]);
+  // The node holds tunables as Numbers, because every consumer does Number
+  // arithmetic with them (Date.now(), timers, byte counts). So a value past
+  // 2^53 -- accepted, since it is within 64 bits -- is held approximately:
+  // 9223372036854775807 becomes 9223372036854775808. Every such value is far
+  // beyond any meaningful timeout, frame count or byte mark, and accepting and
+  // refusing exactly as the other ports do is what the corpus pins.
+  return n === null ? fallback : Number(n);
 }
 
 export function loadTunables() {

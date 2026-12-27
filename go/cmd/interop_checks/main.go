@@ -3,7 +3,8 @@
 // verdicts as the Java, Rust, and Elixir implementations over
 // spec/corpus/framing.json, and `messages` does the same for the message
 // validator over spec/corpus/messages.json. Invoked by interop/check-framing-go.sh
-// and interop/check-messages-go.sh.
+// and interop/check-messages-go.sh. `tunables` checks the BONEMESH_* value
+// parser against spec/corpus/tunables.json (interop/check-tunables-go.sh).
 package main
 
 import (
@@ -12,15 +13,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"forge.axonibyte.com/axonibyte/bonemesh/go/v3/frame"
+	"forge.axonibyte.com/axonibyte/bonemesh/go/v3/internal/tunable"
 	"forge.axonibyte.com/axonibyte/bonemesh/go/v3/message"
 )
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: interop_checks <framing|messages|chunk> <corpus.json>")
+		fmt.Fprintln(os.Stderr, "usage: interop_checks <framing|messages|chunk|tunables> <corpus.json>")
 		os.Exit(2)
 	}
 	doc := decode(os.Args[2])
@@ -32,6 +35,8 @@ func main() {
 		fails = checkMessages(doc)
 	case "chunk":
 		fails = checkChunk(doc)
+	case "tunables":
+		fails = checkTunables(doc)
 	default:
 		fmt.Fprintln(os.Stderr, "unknown mode:", os.Args[1])
 		os.Exit(2)
@@ -216,4 +221,35 @@ func decode(path string) map[string]any {
 		os.Exit(1)
 	}
 	return m
+}
+
+// checkTunables verifies the strict BONEMESH_* value reading against the
+// shared corpus (spec/corpus/tunables.json): a valid case reads exactly its
+// value, an invalid one is refused.
+func checkTunables(doc map[string]any) int {
+	cases, _ := doc["cases"].([]any)
+	fails := 0
+	for _, raw := range cases {
+		c, _ := raw.(map[string]any)
+		in, _ := c["input"].(string)
+		valid, _ := c["valid"].(bool)
+		got, ok := tunable.Parse(in)
+		switch {
+		case valid && !ok:
+			fmt.Printf("FAIL tunables %q: refused, want %v\n", in, c["value"])
+			fails++
+		case valid && strconv.FormatInt(got, 10) != c["value"]:
+			fmt.Printf("FAIL tunables %q: read %d, want %v\n", in, got, c["value"])
+			fails++
+		case !valid && ok:
+			fmt.Printf("FAIL tunables %q: accepted as %d, want refused (%v)\n", in, got, c["why"])
+			fails++
+		}
+	}
+	if len(cases) == 0 {
+		fmt.Println("FAIL tunables: corpus has no cases")
+		return 1
+	}
+	fmt.Printf("tunables: %d cases checked, %d failed\n", len(cases), fails)
+	return fails
 }

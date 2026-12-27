@@ -8,7 +8,7 @@ Each file is JSON so any language can load it. Vectors state what they prove and
 what a conforming implementation must do.
 
 Every file here is checked against every implementation by
-`interop/run-corpus-checks.sh` — nine families times seven implementations, with a
+`interop/run-corpus-checks.sh` — ten families times seven implementations, with a
 missing check treated as a failure rather than a skip. The checks live in
 `interop/` rather than in each `<lang>/` tenant because a tenant syncs one subtree
 and cannot see this directory; the in-tenant suites therefore *mirror* these
@@ -24,6 +24,7 @@ vectors in code, and these scripts are what stop a mirror drifting.
 | `transcripts/pqc-interop.json` | ML-KEM-768 cross-decapsulation and ML-DSA-65 signature verification. | **active** (all seven; the seed-keyed ports verify the signature half and prove ML-KEM live in the matrix) |
 | `transcripts/transport-frame.json` | The transport envelope: `ct = ChaCha20-Poly1305(key, 4 zero bytes‖LE64(seq), empty AAD, inner)`. Checked in both directions — reproduce the ciphertext *and* open it. | **active** (all seven) |
 | `keylog.json` | The `BONEMESH_KEYLOG` format plus a captured stream (`security.md` §8): parse the labels, pick each frame's direction and epoch key, and reproduce the inner message. | **active** (all seven) |
+| `tunables.json` | Strict reading of `BONEMESH_*` values (`protocol.md` §0): the exact inputs accepted, the value read, and every near miss refused -- sign, whitespace, separators, non-ASCII digits, the 64-bit range. | **active** (all seven, 3.3.4) |
 
 Adversarial framing-level inputs a node must reject without crashing (oversize,
 injection, truncation, invalid UTF-8, non-object) live in `framing.json`, and

@@ -7,21 +7,38 @@ treated is still a behaviour two implementations can disagree about -- and two d
 from bonemesh.tunables import load_tunables
 
 
-def test_a_tunable_value_is_parsed_strictly(monkeypatch):
-    # protocol.md section 0: an optional sign then decimal digits and nothing else.
-    # int() accepts digit separators and surrounding whitespace, so int("1_000") is
-    # 1000 and int(" 12 ") is 12 -- this port partially parsed an operator's typo
-    # rather than ignoring it, and the JS port did the same in the other direction by
-    # reading "12abc" as 12. Both now fall back to the default.
-    for bad in ("1_000", " 12 ", "12abc", "abc", "1.5", "+12", "0x10", ""):
-        monkeypatch.setenv("BONEMESH_PROBE_TIMEOUT_MS", bad)
-        assert load_tunables().probe_timeout_ms == 15000, f"{bad!r} was not ignored"
+# The 29 cases of spec/corpus/tunables.json, duplicated deliberately: this tenant
+# cannot see spec/, and interop/check-tunables-python.sh is what stops this copy
+# drifting from the corpus. (input, the value read, or None for "refused").
+CORPUS_CASES = [
+    ("0", 0), ("1200", 1200), ("-1", -1), ("-0", 0), ("007", 7),
+    ("9223372036854775807", 9223372036854775807),
+    ("-9223372036854775808", -9223372036854775808),
+    ("", None), ("+12", None), ("-", None), ("+", None), ("--1", None),
+    (" 12", None), ("12 ", None), ("\t12", None), ("12\n", None), ("\n12", None),
+    ("1_000", None), ("1,000", None), ("12abc", None), ("abc", None),
+    ("1.5", None), ("1e3", None), ("0x10", None),
+    ("\u0663", None), ("\uff11\uff12", None),
+    ("9223372036854775808", None), ("-9223372036854775809", None),
+    ("99999999999999999999999", None),
+]
 
-    # ...and a well-formed value is still read, so this is strictness and not a ban.
-    monkeypatch.setenv("BONEMESH_PROBE_TIMEOUT_MS", "1200")
-    assert load_tunables().probe_timeout_ms == 1200
-    monkeypatch.setenv("BONEMESH_PROBE_TIMEOUT_MS", "-1")
-    assert load_tunables().probe_timeout_ms == -1
+
+def test_a_tunable_value_is_parsed_strictly(monkeypatch):
+    # protocol.md section 0: an optional minus sign, then ASCII digits, and nothing
+    # else, within the signed 64-bit range. int() accepts digit separators and
+    # surrounding whitespace, so int("1_000") is 1000 and int(" 12 ") is 12; a
+    # pattern ending in "$" also matched "12\n", and Python's int is unbounded, so
+    # this port read values every other port refused. All now fall back.
+    # Read through the environment, as a node does, not through parse_int alone.
+    assert len(CORPUS_CASES) == 29
+    for raw, want in CORPUS_CASES:
+        monkeypatch.setenv("BONEMESH_PROBE_TIMEOUT_MS", raw)
+        got = load_tunables().probe_timeout_ms
+        if want is None:
+            assert got == 15000, f"{raw!r} was not ignored (read {got})"
+        else:
+            assert got == want, f"{raw!r} read {got}, want {want}"
 
 
 def test_the_send_mark_defaults_to_one_mebibyte_and_reads_the_environment(monkeypatch):

@@ -129,6 +129,12 @@ func TestTunablesEnvAndDefaults(t *testing.T) {
 	if loadTunables().sendHWM != 4096 {
 		t.Fatal("BONEMESH_SEND_HWM_BYTES override ignored")
 	}
+	// The node reads through the strict parser (protocol.md §0,
+	// spec/corpus/tunables.json): strconv.ParseInt alone would take "+1234".
+	t.Setenv("BONEMESH_PROBE_TIMEOUT_MS", "+1234")
+	if got := loadTunables().probeTimeoutMS; got != 15000 {
+		t.Fatalf("a leading '+' was read as %d instead of falling back", got)
+	}
 	t.Setenv("BONEMESH_PROBE_TIMEOUT_MS", "garbage")
 	if loadTunables().probeTimeoutMS != 15000 {
 		t.Fatal("unparseable env did not fall back to default")
