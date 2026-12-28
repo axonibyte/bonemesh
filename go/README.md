@@ -11,7 +11,7 @@ Dependencies are vendored, so every build and test is offline. Requires Go 1.26.
 ## Depending on it
 
 ```sh
-GOPROXY=direct go get forge.axonibyte.com/axonibyte/bonemesh/go/v3@v3.3.3
+GOPROXY=direct go get forge.axonibyte.com/axonibyte/bonemesh/go/v3@v3.3.4
 ```
 
 The path names this repository's **public HTTPS face**, which is the only host

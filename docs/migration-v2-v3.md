@@ -85,6 +85,52 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   Within a single version there is no such caveat: the 49-cell interop matrix sends
   96 KB in every pair.
 
+## Notes for 3.3.4
+
+- **Nothing on the wire changed, except one new nak reason.** `v` stays 3 and no
+  pinned vector moves. A relay may now answer `nak{reason:"congested"}` (below);
+  a receiver already tolerates any reason (§8), so a mixed 3.3.3/3.3.4 mesh
+  interoperates, and the interop matrix and every tier pass.
+
+- **A link's outbound backlog is bounded, and a send still never waits (D27).**
+  3.3.3 made every port's queue unbounded. `BONEMESH_SEND_HWM_BYTES` (default
+  1 MiB; 0 restores 3.3.3) now bounds each link's unwritten bytes
+  (`protocol.md` §7):
+  - **A message is admitted whole or not at all.** An application send is
+    judged once, before any segment goes. Below the mark all of it goes; at or
+    over it none does, the whole message is queued for retry, and `send`
+    returns false.
+  - **Callers that discard `send`'s result should stop.** A false now happens
+    under ordinary load, not only when a peer is unreachable. A caller that
+    must not lose a message retries it, or relies on the retry queue and
+    listens for acks.
+  - **A refusal is no longer silent.** The retry queue takes a message whole or
+    not at all, also when a link dies mid-send, and a message it cannot hold is
+    reported at once as a synthesized `nak{reason:"queue-full"}` on the ack
+    listener, beside the existing `expired`.
+  - **Relays are bounded too.** A relay whose onward link is over the mark drops
+    the segment and answers `nak{reason:"congested"}` naming that hop, so the
+    bound holds at every hop and not only at the origin.
+  - **Rust's `send` changed meaning to match its documentation.** It returned
+    true for a message that was only queued; like every other port's, it now
+    returns true only when every segment was handed to a next hop.
+
+- **Every port reads a tunable the same way (D28).** The ports disagreed about
+  `+12` (four read it as 12, three refused it), about surrounding whitespace and
+  non-ASCII digits (Java accepted them), about a trailing newline (Python and
+  PHP accepted it), and about values past the 64-bit range. §0 now states the
+  rule exactly -- an optional minus sign, ASCII digits, nothing else, within the
+  signed 64-bit range -- and `spec/corpus/tunables.json` pins it as a tenth
+  corpus family. A value one port used to accept may now fall back to its
+  default: check any `BONEMESH_*` setting written with a `+`, spaces, or
+  separators.
+
+- **Elixir dials a peer given by IP address without a name lookup (D29).** OTP
+  sends every string address through its configured resolver, which on Unix is
+  an external helper that can time out under load and answer `nxdomain` even
+  for `"127.0.0.1"`. A literal address is now used as one; hostnames are still
+  resolved.
+
 ## Notes for 3.3.3
 
 - **Nothing on the wire changed.** `v` stays 3, no pinned vector moves, and a
@@ -102,7 +148,9 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   slow to read; it now queues and returns at once, as it always did in JS and
   Python. The queue is unbounded, so a sender that must not outrun a slow peer
   should pace itself on acks (`SendM` and the ack listener) rather than on the
-  send call.
+  send call. *Superseded in 3.3.4 (D27):* the queue is now bounded by the send
+  mark and `send` returns false at it. Pacing on acks was never a full answer --
+  an ack bounds what the origin has in flight, not a relay's queue.
 
 - **Closing delivers what is queued, for at most 5 s.** A bye, kill, or idle or
   probe-timeout teardown writes what is already queued before the socket goes,
