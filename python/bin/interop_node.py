@@ -159,10 +159,52 @@ async def mesh(f: dict) -> int:
     return 0
 
 
+async def flood(f: dict) -> int:
+    """The pressure arm (tier 14, D27): dial one peer and push --count messages of
+    --bytes payload each at it back to back, never waiting, and record what each
+    send returned. With --kill-after K the sender aborts its own link's transport
+    after the K-th send and keeps sending, which is the link-dead case. The node
+    then stays up for the rest of --seconds so the retry queue can drain and acks
+    and naks can arrive (--acks). Every observation is one JSON line in --results:
+      {"seq": i, "mid": "...", "ok": true|false, "at_ms": t, "phase": "live"|"dead"}
+    so the oracle in tier14.sh can account for every message by mid: delivered
+    whole, refused with a nak, or (True, then the link died) lost with the link.
+    """
+    node = await Node.start(config(f), 0)
+    observe(node, f)
+    try:
+        await node.connect(f["host"], int(f["port"]))
+    except Exception as e:
+        print(f"flood connect: {e}", file=sys.stderr)
+        node.kill()
+        return 1
+    count = int(f.get("count", 100)); size = int(f.get("bytes", 50000))
+    kill_after = int(f.get("kill-after", 0))
+    to = f["to"]; results = f["results"]
+    t0 = time.monotonic(); phase = "live"
+    for i in range(count):
+        if kill_after and i == kill_after:
+            link = node.links.get(to.lower())
+            if link is not None:
+                link.writer.transport.abort()
+            # let the loop deliver connection_lost before the next send, as a real
+            # link death happens between an application's sends, not inside one
+            await asyncio.sleep(0.05)
+            phase = "dead"
+        mid, ok = node.send_mid(to, {"seq": i, "fill": "x" * size})
+        append_json_line(results, {"seq": i, "mid": mid, "ok": ok,
+                                   "at_ms": int((time.monotonic() - t0) * 1000), "phase": phase})
+    deadline = time.monotonic() + seconds(f)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    node.kill()
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if not argv:
-        print("usage: interop_node <keygen|listen|connect|mesh|caps> [--flag value ...]",
+        print("usage: interop_node <keygen|listen|connect|mesh|flood|caps> [--flag value ...]",
               file=sys.stderr)
         return 2
     mode, rest = argv[0], argv[1:]
@@ -178,7 +220,9 @@ def main() -> int:
         return asyncio.run(connect(f))
     if mode == "mesh":
         return asyncio.run(mesh(f))
-    print("usage: interop_node <keygen|listen|connect|mesh|caps> [--flag value ...]",
+    if mode == "flood":
+        return asyncio.run(flood(f))
+    print("usage: interop_node <keygen|listen|connect|mesh|flood|caps> [--flag value ...]",
           file=sys.stderr)
     return 2
 
