@@ -235,6 +235,10 @@ func (n *Node) Send(to string, payload any) bool {
 // the mark too (handleData, nak "congested"); the node's own control frames
 // (acks, naks, echoes, routing, rekey, bye) bypass it, so the read side never
 // waits and D26 cannot return.
+//
+// With retry disabled (BONEMESH_RETRY_MAX_MS=0) there is no queue, so the
+// boolean is the whole answer: a false is followed by no nak and no later
+// delivery -- neither "queue-full" nor "expired" is ever synthesized for it.
 func (n *Node) SendM(to string, payload any) (string, bool) {
 	mid := message.NewMID()
 	segments, err := message.Split(mid, n.cfg.Label, to, message.DefaultTTL, payload)
@@ -278,7 +282,8 @@ func (n *Node) overMark(label string) bool {
 // than kept in part, which the receiver could not tell from one still
 // arriving (D27). A refusal is not silent: the origin's ack listener gets a
 // synthesized nak{reason:"queue-full"} (never on the wire), as it gets
-// "expired" when a queued message runs out of lifetime.
+// "expired" when a queued message runs out of lifetime. A no-op when retry is
+// disabled: there is no queue to refuse from, so no nak either (see SendM).
 func (n *Node) enqueueRetryAll(to string, segments []map[string]any) {
 	if n.tun.retryMaxMS <= 0 || len(segments) == 0 {
 		return

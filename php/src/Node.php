@@ -184,7 +184,10 @@ final class Node
 
     // Routes an application payload toward any reachable destination. Returns
     // true if the message was handed to a next hop this instant; otherwise it is
-    // queued for bounded retry (F2) when retry is enabled.
+    // queued for bounded retry (F2) when retry is enabled. With retry disabled
+    // (BONEMESH_RETRY_MAX_MS=0) there is no queue, so false is the whole answer:
+    // no nak and no later delivery follow it -- neither "queue-full" nor
+    // "expired" is ever synthesized for that message.
     public function send(string $to, $payload): bool
     {
         [, $ok] = $this->sendInternal($to, $payload);
@@ -194,6 +197,8 @@ final class Node
     // send that also returns the message id, so a caller can correlate the
     // ack/nak delivered to an onAck listener (protocol.md §7). The mid is always
     // returned, even when there is no route yet (the message is queued for retry).
+    // It does not say whether the message went: with retry disabled one that did
+    // not go gets no nak naming this mid, so a caller that must know uses send.
     public function sendMid(string $to, $payload): ?string
     {
         [$mid, ] = $this->sendInternal($to, $payload);

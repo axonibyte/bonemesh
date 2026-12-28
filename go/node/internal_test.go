@@ -302,6 +302,35 @@ func TestRetryDisabledQueuesNothing(t *testing.T) {
 	}
 }
 
+// F2 disabled, from the caller's side: SendM's false is the whole answer, and
+// no nak follows it. A queued message would have expired into nak{"expired"}
+// at the next retry sweep; 2.5 s spans two (one per heartbeat).
+func TestRetryDisabledSendIsFollowedByNoNak(t *testing.T) {
+	t.Setenv("BONEMESH_RETRY_MAX_MS", "0")
+	rootPub, rootPriv := rootKeys(t)
+	n, err := Start(cfgFor(t, rootPub, rootPriv, "alpha"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Kill()
+	acks := n.AckListener()
+
+	if _, ok := n.SendM("nowhere", map[string]any{"x": 1}); ok {
+		t.Fatal("a send with no route reported it was handed to a next hop")
+	}
+	select {
+	case a := <-acks:
+		t.Fatalf("a nak followed a send with retry disabled: %v", a)
+	case <-time.After(2*heartbeatInterval + 500*time.Millisecond):
+	}
+	n.mu.Lock()
+	q := len(n.pending)
+	n.mu.Unlock()
+	if q != 0 {
+		t.Fatalf("%d destinations queued with retry disabled", q)
+	}
+}
+
 // F5: under a low frame threshold the session initiator rekeys the live link;
 // both ends advance their rekey epoch and application delivery continues across
 // the key swap without interruption.

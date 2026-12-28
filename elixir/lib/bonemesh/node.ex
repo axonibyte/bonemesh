@@ -35,12 +35,23 @@ defmodule Bonemesh.Node do
   @doc "Dials a peer and completes the handshake as initiator. Returns `{:ok, label}`."
   def connect(node, host, port), do: GenServer.call(node, {:connect, host, port}, 15_000)
 
-  @doc "Sends an application payload toward `to`. Returns true if routed."
+  @doc """
+  Sends an application payload toward `to`. Returns true if the whole message
+  was handed to a next hop now; false if it was queued for retry (no route yet,
+  or the link over the send mark) or refused.
+
+  With retry disabled (`BONEMESH_RETRY_MAX_MS=0`) there is no queue, so false is
+  the whole answer: no nak and no later delivery follow it -- neither
+  "queue-full" nor "expired" is ever synthesized for that message.
+  """
   def send(node, to, payload), do: GenServer.call(node, {:send, to, payload})
 
   @doc """
   Sends like `send/3` but returns `{:ok, mid}` (the message id, for correlating
-  the ack/nak delivered to an ack listener) or `:error` if unroutable.
+  the ack/nak delivered to an ack listener). It always returns `{:ok, mid}`,
+  also when the message was queued or refused, and does not say whether it went:
+  with retry disabled a message that did not go gets no nak naming this id, so
+  a caller that must know uses `send/3`.
   """
   def send_mid(node, to, payload), do: GenServer.call(node, {:send_mid, to, payload})
 

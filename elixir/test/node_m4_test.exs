@@ -113,6 +113,20 @@ defmodule Bonemesh.NodeM4Test do
     assert :sys.get_state(alpha).pending == %{}
   end
 
+  # F2 disabled, from the caller's side: send's false is the whole answer, and no
+  # nak follows it. 2.5 s spans two retry sweeps (one per 1 s heartbeat), where a
+  # queued message would have expired into nak{"expired"}.
+  test "retry disabled: no nak follows a send's false", ctx do
+    System.put_env("BONEMESH_RETRY_MAX_MS", "0")
+    on_exit(fn -> System.delete_env("BONEMESH_RETRY_MAX_MS") end)
+
+    alpha = start_node(ctx, "alpha")
+    Node.add_ack_listener(alpha, self())
+    refute Node.send(alpha, "ghost", %{"m" => "x"})
+    refute_receive {:bonemesh_ack, _}, 2_500
+    assert :sys.get_state(alpha).pending == %{}
+  end
+
   # F5: under a low frame threshold the session initiator rekeys the live link;
   # both ends advance their rekey epoch and delivery continues across the swap.
   test "rekey under traffic advances epoch and keeps delivering", ctx do

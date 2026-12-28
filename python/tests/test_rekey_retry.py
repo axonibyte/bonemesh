@@ -154,8 +154,15 @@ def test_retry_can_be_disabled_entirely(run_async, issue, monkeypatch):
         alpha = await Node.start(issue("alpha"), 0)
         try:
             assert alpha.tun.retry_max_ms == 0
+            acks = []
+            alpha.on_ack(acks.append)
             mid, ok = alpha.send_mid("nowhere", {"x": 1})
             assert not ok
+            # With no queue the False is the whole answer: no nak follows it.
+            # 2.5 s spans two retry sweeps (one per 1 s heartbeat), where a
+            # queued message would have expired into nak{"expired"}.
+            await asyncio.sleep(2.5)
+            assert acks == [], f"a nak followed a send with retry disabled: {acks}"
             assert alpha.pending == {}, "a send was queued with retry disabled"
         finally:
             alpha.kill()

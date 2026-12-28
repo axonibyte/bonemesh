@@ -237,6 +237,10 @@ impl Node {
     /// its next hop's link over the send mark (D27) -- as in every other port.
     /// Until 3.3.4 this returned `send_mid(..).is_some()`, true for a queued
     /// message, which contradicted the line above.
+    ///
+    /// With retry disabled (`BONEMESH_RETRY_MAX_MS=0`) there is no queue, so the
+    /// boolean is the whole answer: a false is followed by no nak and no later
+    /// delivery -- neither "queue-full" nor "expired" is ever synthesized for it.
     pub fn send(&self, to: &str, payload: Value) -> bool {
         matches!(self.send_segments(to, payload), Some((_, true)))
     }
@@ -251,6 +255,10 @@ impl Node {
     /// naming its mid, and a caller that never received the mid cannot match it.
     /// Returning None also made "not routable yet" indistinguishable from "over a §0
     /// bound", which is a permanent failure.
+    ///
+    /// With retry disabled (`BONEMESH_RETRY_MAX_MS=0`) a message that did not go
+    /// is not queued and no nak will name this id; use [`Node::send`] when the
+    /// caller needs to know whether it went.
     pub fn send_mid(&self, to: &str, payload: Value) -> Option<String> {
         self.send_segments(to, payload).map(|(mid, _)| mid)
     }
@@ -839,7 +847,8 @@ fn enqueue_retry(inner: &Arc<Inner>, msg: &Value) {
 // the receiver could not tell from one still arriving (D27). A refusal is not
 // silent: the origin's ack listener gets a synthesized nak{reason:"queue-full"}
 // (never on the wire), as it gets "expired" when a queued message runs out of
-// lifetime. A no-op when retry is disabled (retry_max_ms == 0) (F2).
+// lifetime. A no-op when retry is disabled (retry_max_ms == 0) (F2): no queue,
+// so no nak either -- send's false is the whole answer.
 fn enqueue_retry_all(inner: &Arc<Inner>, to: &str, segments: &[Value]) {
     if inner.tun.retry_max_ms <= 0 || segments.is_empty() {
         return;
@@ -1357,6 +1366,23 @@ mod lifecycle_tests {
         let msg = message::data("cccccccccccccccccccccccccccccccc", "self", "peer", message::DEFAULT_TTL, json!({}));
         enqueue_retry(&inner, &msg);
         assert!(inner.pending.lock().unwrap().is_empty(), "retry queued even though disabled");
+    }
+
+    // F2 disabled, from the caller's side: send's false is the whole answer, and
+    // no nak follows it. Drained past any lifetime, a queued message would have
+    // expired into nak{"expired"}; with no queue there is nothing to report.
+    #[test]
+    fn retry_disabled_send_is_followed_by_no_nak() {
+        let inner = inner_retry(0);
+        let n = Node { inner: inner.clone(), port: 0 };
+        let acks = n.add_ack_listener();
+        assert!(!n.send("ghost", json!({"x": 1})), "a send with no route reported it was handed to a next hop");
+        drain_retries(&inner, now_millis() + 1_000);
+        drain_retries(&inner, now_millis() + 60_000);
+        if let Ok(a) = acks.recv_timeout(Duration::from_millis(200)) {
+            panic!("a nak followed a send with retry disabled: {a}");
+        }
+        assert!(inner.pending.lock().unwrap().is_empty(), "a send was queued with retry disabled");
     }
 
     #[test]

@@ -357,13 +357,17 @@ export class Node {
   }
 
   // Routes an application payload toward any reachable destination. Returns
-  // true if the message was handed to a next hop.
+  // true if the message was handed to a next hop. With retry disabled
+  // (BONEMESH_RETRY_MAX_MS=0) there is no queue, so false is the whole answer:
+  // no nak and no later delivery follow it -- neither "queue-full" nor
+  // "expired" is ever synthesized for that message.
   send(to, payload) {
     return this.sendMid(to, payload).ok;
   }
 
   // Send that also returns the message id, so a caller can correlate the
-  // ack/nak delivered to onAck (protocol.md §7). Returns { mid, ok }.
+  // ack/nak delivered to onAck (protocol.md §7). Returns { mid, ok }; ok is
+  // send's answer, and with retry disabled it is the only one (see send).
   sendMid(to, payload) {
     return this.#sendWithTtl(to, payload, message.DEFAULT_TTL);
   }

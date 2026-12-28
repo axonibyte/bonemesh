@@ -353,4 +353,26 @@ public final class NodeLifecycleTest {
       node.kill();
     }
   }
+
+  // F2 disabled, from the caller's side: send's false is the whole answer, and no
+  // nak follows it. Drained past any lifetime, a queued message would have
+  // expired into nak{"expired"}; with no queue there is nothing to report.
+  @Test
+  void retryDisabledSendIsFollowedByNoNak() throws Exception {
+    Node node = bareNode();
+    try {
+      node.useTunablesForTest(Tunables.forTestRetry(50L, 0L));
+      java.util.List<JSONObject> acks = new java.util.concurrent.CopyOnWriteArrayList<>();
+      node.addAckListener(acks::add);
+      assertFalse(node.send("ghost", new JSONObject().put("x", 1)),
+          "a send with no route reported it was handed to a next hop");
+      drainRetries(node, System.currentTimeMillis() + 1000);
+      drainRetries(node, System.currentTimeMillis() + 60_000);
+      assertEquals(java.util.List.of(), java.util.List.copyOf(acks),
+          "a nak followed a send with retry disabled");
+      assertTrue(pending(node).isEmpty(), "a send was queued with retry disabled");
+    } finally {
+      node.kill();
+    }
+  }
 }

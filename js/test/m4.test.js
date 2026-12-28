@@ -56,12 +56,24 @@ test('F2: an unroutable send is queued and reported expired to the ack listener'
   assert.equal(got[0].mid, mid);
 });
 
-test('F2: retry disabled (retryMaxMs=0) queues nothing', () => {
+test('F2: retry disabled (retryMaxMs=0) queues nothing, and no nak follows the false', async (t) => {
   process.env.BONEMESH_RETRY_MAX_MS = '0';
   const root = newRoot();
-  const n = new Node(config(root, 'self'));
-  delete process.env.BONEMESH_RETRY_MAX_MS;
-  n.sendMid('peer', { x: 1 });
+  let n;
+  try {
+    n = await Node.start(config(root, 'self'), 0);
+  } finally {
+    delete process.env.BONEMESH_RETRY_MAX_MS;
+  }
+  t.after(() => n.kill());
+  const acks = [];
+  n.onAck((a) => acks.push(a));
+  assert.equal(n.sendMid('peer', { x: 1 }).ok, false);
+  // With no queue the false is the whole answer. 2.5 s spans two retry sweeps
+  // (one per 1 s heartbeat), where a queued message would have expired into
+  // nak{"expired"}.
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.deepEqual(acks, [], 'a nak followed a send with retry disabled');
   assert.equal(n.pending.size, 0, 'nothing queued when retry is disabled');
 });
 

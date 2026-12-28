@@ -429,12 +429,17 @@ class Node:
         return peer
 
     def send(self, to: str, payload) -> bool:
-        """Route an application payload. True if handed to a next hop."""
+        """Route an application payload. True if handed to a next hop.
+
+        With retry disabled (``BONEMESH_RETRY_MAX_MS=0``) there is no queue, so
+        False is the whole answer: no nak and no later delivery follow it --
+        neither "queue-full" nor "expired" is ever synthesized for it."""
         return self.send_mid(to, payload)[1]
 
     def send_mid(self, to: str, payload) -> tuple[str, bool]:
         """Send, also returning the message id so a caller can correlate the
-        ack/nak delivered to ``on_ack`` (protocol.md §7)."""
+        ack/nak delivered to ``on_ack`` (protocol.md §7). The flag is ``send``'s
+        answer, and with retry disabled it is the only one (see ``send``)."""
         return self._send_with_ttl(to, payload, message.DEFAULT_TTL)
 
     def _send_with_ttl(self, to: str, payload, ttl: int) -> tuple[str, bool]:

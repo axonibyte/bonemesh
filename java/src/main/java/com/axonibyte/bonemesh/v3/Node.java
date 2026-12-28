@@ -194,6 +194,11 @@ public final class Node {
   /**
    * Sends an application payload toward a destination.
    *
+   * <p>With retry disabled ({@code BONEMESH_RETRY_MAX_MS=0}) there is no queue,
+   * so the result is the whole answer: a {@code false} is followed by no nak and
+   * no later delivery &mdash; neither "queue-full" nor "expired" is ever
+   * synthesized for that message.</p>
+   *
    * @param to the destination label
    * @param payload the application payload
    * @return <code>true</code> if the message was handed to a next hop
@@ -242,6 +247,10 @@ public final class Node {
    * Sends an application payload and returns its message id, so a caller can
    * correlate the ack or nak later delivered to {@link #addAckListener} against
    * the message it answers (protocol.md &sect;7).
+   *
+   * <p>The id is returned whether or not the message went. With retry disabled a
+   * message that did not go is not queued and no nak will name this id; a caller
+   * that must know whether it went uses {@link #send}.</p>
    *
    * @param to the destination label
    * @param payload the application payload

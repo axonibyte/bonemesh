@@ -155,6 +155,23 @@ test('F2: retry disabled queues nothing', function () {
     assertEq(0, count(m4_prop($node, $ref, 'pending')), 'queued even though retry disabled');
 });
 
+// F2 disabled, from the caller's side: send's false is the whole answer, and no
+// nak follows it. Drained past any lifetime, a queued message would have expired
+// into nak{"expired"}; with no queue there is nothing to report.
+test('F2: retry disabled -- no nak follows a send\'s false', function () {
+    [$node, $ref] = m4_bare('self');
+    m4_set_tun($node, $ref, ['retryMaxMs' => 0]);
+    $got = [];
+    $node->onAck(function ($m) use (&$got) {
+        $got[] = $m;
+    });
+    assertTrue(!$node->send('ghost', ['x' => 1]), 'a send with no route reported it was handed to a next hop');
+    m4_invoke($node, $ref, 'drainRetries', [m4_nowms() + 1000]);
+    m4_invoke($node, $ref, 'drainRetries', [m4_nowms() + 60000]);
+    assertEq([], $got, 'a nak followed a send with retry disabled');
+    assertEq(0, count(m4_prop($node, $ref, 'pending')), 'a send was queued with retry disabled');
+});
+
 test('F5: Transport swapSend/swapReceive reset the direction seq and rekey', function () {
     $kA = str_repeat("\x01", 32);
     $kB = str_repeat("\x02", 32);
