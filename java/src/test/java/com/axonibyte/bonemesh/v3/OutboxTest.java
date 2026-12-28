@@ -72,7 +72,14 @@ public final class OutboxTest {
    * peer, so once both sockets' buffers filled each side's reader waited on its
    * own blocked writer and neither ever drained the other. The volume fills
    * loopback buffers many times over. The oracle is the payloads: every one each
-   * side sent arrives at the other, inside a deadline the old code never met.
+   * side sent arrives at the other.
+   *
+   * A wedge is no progress, so that is what fails the test: 30 s with no new
+   * delivery in either direction. A fixed total deadline (120 s, before) also
+   * failed a link that was only slow -- under load on a 4-core box, delivery was
+   * measured climbing steadily at ~8 a second each way when that deadline called
+   * it "wedged" at about 1000 of 1500, on 3.3.3 and 3.3.4 alike. The outer cap
+   * stays so a crawl that never finishes still ends.
    */
   @Test void bothEndsSendingAtOnceDoNotWedgeTheLink() throws Exception {
     Signer root = Signer.generate(Signer.Level.DSA87, RNG);
@@ -113,11 +120,24 @@ public final class OutboxTest {
       t.start();
     }
 
-    long deadline = System.currentTimeMillis() + 120_000;
+    final long stallMillis = 30_000;
+    final long capMillis = 600_000;
+    long start = System.currentTimeMillis();
+    long lastProgress = start;
+    int seen = atA.get() + atB.get();
     while(senders.get() < 2 || atA.get() < count || atB.get() < count) {
-      if(System.currentTimeMillis() > deadline)
-        fail("link wedged: " + senders.get() + " of 2 senders finished; alpha received "
-            + atA.get() + " of " + count + ", beta received " + atB.get() + " of " + count);
+      long now = System.currentTimeMillis();
+      int delivered = atA.get() + atB.get();
+      if(delivered != seen) {
+        seen = delivered;
+        lastProgress = now;
+      }
+      String where = senders.get() + " of 2 senders finished; alpha received "
+          + atA.get() + " of " + count + ", beta received " + atB.get() + " of " + count;
+      if(now - lastProgress > stallMillis)
+        fail("link wedged: nothing delivered for " + stallMillis / 1000 + " s; " + where);
+      if(now - start > capMillis)
+        fail("still delivering but not done after " + capMillis / 1000 + " s; " + where);
       Thread.sleep(20);
     }
   }
