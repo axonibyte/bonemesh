@@ -19,6 +19,8 @@ base64 PEM).
 import asyncio
 import base64
 import json
+import os
+import signal
 import sys
 import time
 
@@ -169,6 +171,12 @@ async def flood(f: dict) -> int:
       {"seq": i, "mid": "...", "ok": true|false, "at_ms": t, "phase": "live"|"dead"}
     so the oracle in tier14.sh can account for every message by mid: delivered
     whole, refused with a nak, or (True, then the link died) lost with the link.
+
+    With --stall-pid P the receiver (process P) is stopped (SIGSTOP) once the link
+    is up and continued (SIGCONT) after the last send, so the flood meets a
+    receiver that reads nothing. Without it, whether the backlog crosses the mark
+    depends on how fast the receiver happens to read, and a fast host never
+    crosses it -- the live arm then tests no pressure at all.
     """
     node = await Node.start(config(f), 0)
     observe(node, f)
@@ -181,6 +189,22 @@ async def flood(f: dict) -> int:
     count = int(f.get("count", 100)); size = int(f.get("bytes", 50000))
     kill_after = int(f.get("kill-after", 0))
     to = f["to"]; results = f["results"]
+    stall = int(f.get("stall-pid", 0))
+    if stall:
+        os.kill(stall, signal.SIGSTOP)
+    try:
+        await flood_sends(node, to, results, count, size, kill_after)
+    finally:
+        if stall:
+            os.kill(stall, signal.SIGCONT)
+    deadline = time.monotonic() + seconds(f)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    node.kill()
+    return 0
+
+
+async def flood_sends(node, to: str, results: str, count: int, size: int, kill_after: int) -> None:
     t0 = time.monotonic(); phase = "live"
     for i in range(count):
         if kill_after and i == kill_after:
@@ -194,11 +218,6 @@ async def flood(f: dict) -> int:
         mid, ok = node.send_mid(to, {"seq": i, "fill": "x" * size})
         append_json_line(results, {"seq": i, "mid": mid, "ok": ok,
                                    "at_ms": int((time.monotonic() - t0) * 1000), "phase": phase})
-    deadline = time.monotonic() + seconds(f)
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.2)
-    node.kill()
-    return 0
 
 
 def main() -> int:

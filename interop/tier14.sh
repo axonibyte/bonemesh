@@ -127,15 +127,21 @@ run_arm() { # $1 = live | dead
   : > "$out"; : > "$res"; : > "$acks"
   "$PY" listen --port "$port" --mesh "$mesh" --root-pub "$work/ca/root.pub" --cert "$work/one.cert.json" \
     --id-pub "$work/one.pub" --id-priv "$work/one.priv" --out "$out" --seconds $((SECONDS_UP + 8)) >"$work/$arm.listen.log" 2>&1 &
+  lpid=$!   # python.sh execs, so this is the listener itself
+  # The live arm stalls the receiver for the duration of the flood (SIGSTOP once the link
+  # is up, SIGCONT after the last send): without that, whether the backlog crosses the
+  # mark is a race against how fast the listener reads, and a fast host never crosses it.
+  stall=0; [ "$arm" = live ] && stall=$lpid
   tries=0
   while ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do tries=$((tries + 1)); [ "$tries" -gt 100 ] && break; sleep 0.1; done
   exec 3>&- 3<&- 2>/dev/null || true
   "$PY" flood --mesh "$mesh" --root-pub "$work/ca/root.pub" --cert "$work/two.cert.json" \
     --id-pub "$work/two.pub" --id-priv "$work/two.priv" --host 127.0.0.1 --port "$port" --to one \
-    --count "$COUNT" --bytes "$BYTES" --kill-after "$kill_after" --results "$res" --acks "$acks" --seconds "$SECONDS_UP" >"$work/$arm.flood.log" 2>&1 || true
+    --count "$COUNT" --bytes "$BYTES" --kill-after "$kill_after" --stall-pid "$stall" --results "$res" --acks "$acks" --seconds "$SECONDS_UP" >"$work/$arm.flood.log" 2>&1 || true
   sleep 2
-  echo "== arm: $arm (count=$COUNT bytes=$BYTES hwm=$BONEMESH_SEND_HWM_BYTES kill-after=$kill_after)"
+  echo "== arm: $arm (count=$COUNT bytes=$BYTES hwm=$BONEMESH_SEND_HWM_BYTES kill-after=$kill_after stall-receiver=$([ "$stall" = 0 ] && echo no || echo yes))"
   if oracle "$res" "$out" "$acks" "$BYTES" "$arm"; then :; else fail=1; tail -3 "$work/$arm.flood.log" "$work/$arm.listen.log" 2>/dev/null | sed 's/^/    /'; fi
+  kill -CONT "$lpid" 2>/dev/null || true   # never leave a stopped listener for wait to hang on
   kill $(jobs -p) 2>/dev/null || true; wait 2>/dev/null || true
 }
 
