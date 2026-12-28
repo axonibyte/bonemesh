@@ -1073,7 +1073,7 @@ defmodule Bonemesh.Node do
   end
 
   defp dial(host, port, s) do
-    host = if is_binary(host), do: String.to_charlist(host), else: host
+    host = dial_address(host)
 
     with {:ok, socket} <- :gen_tcp.connect(host, port, tcp_opts(), 5000) do
       now = System.system_time(:second)
@@ -1148,6 +1148,22 @@ defmodule Bonemesh.Node do
 
   # packet: :line frames on newline; buffer/packet_size must exceed the largest
   # frame (post-quantum bmx2 runs ~20 KB, transport frames up to 64 KiB).
+  # A literal IP address is used as one, never handed to the name resolver.
+  # OTP passes every string address through its configured lookup first, and on
+  # a node whose lookup is `native` (the Unix default) that is the external
+  # inet_gethost helper, which under load can time out and answer :nxdomain for
+  # "127.0.0.1" -- so a peer configured by IP could fail to dial for a reason
+  # that has nothing to do with the peer. Only a real hostname is looked up.
+  @doc false
+  def dial_address(host) do
+    host = if is_binary(host), do: String.to_charlist(host), else: host
+
+    case is_list(host) && :inet.parse_strict_address(host) do
+      {:ok, ip} -> ip
+      _ -> host
+    end
+  end
+
   defp tcp_opts,
     do: [:binary, {:packet, :line}, {:active, false}, {:packet_size, 200_000}, {:buffer, 200_000}]
 

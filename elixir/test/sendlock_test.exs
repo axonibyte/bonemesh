@@ -91,7 +91,7 @@ defmodule Bonemesh.SendLockTest do
 
     {:ok, sock} =
       :gen_tcp.connect(
-        ~c"127.0.0.1",
+        {127, 0, 0, 1},
         Node.port(node),
         [:binary, {:packet, :line}, {:active, false}, {:packet_size, 200_000}, {:buffer, 200_000}]
       )
