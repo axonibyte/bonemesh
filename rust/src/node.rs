@@ -1325,7 +1325,7 @@ mod lifecycle_tests {
 
         drain_retries(&inner, now_millis() + 10_000); // well past next_at
         assert!(
-            inner.pending.lock().unwrap().get("peer").map_or(true, |q| q.is_empty()),
+            inner.pending.lock().unwrap().get("peer").is_none_or(|q| q.is_empty()),
             "a deliverable retry was not drained from the queue"
         );
     }
@@ -1348,7 +1348,7 @@ mod lifecycle_tests {
         }
         drain_retries(&inner, now_millis());
         assert!(
-            inner.pending.lock().unwrap().get("peer").map_or(true, |q| q.is_empty()),
+            inner.pending.lock().unwrap().get("peer").is_none_or(|q| q.is_empty()),
             "expired retry not dropped"
         );
         let a = rx.recv_timeout(Duration::from_secs(1)).expect("no expiry report");

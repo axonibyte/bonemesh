@@ -91,7 +91,7 @@ fn kill_closes_established_links() {
     // synchronous and the peer's reaction is not, so "empty the instant kill()
     // returns" is the one assertion only the drain can satisfy.
     assert!(
-        alpha.session_info().as_object().map_or(true, |o| o.is_empty()),
+        alpha.session_info().as_object().is_none_or(|o| o.is_empty()),
         "kill() returned with sessions still registered: {:?}",
         alpha.session_info()
     );

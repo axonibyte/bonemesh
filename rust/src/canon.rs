@@ -20,7 +20,7 @@ pub fn canonicalize(cert: &Value) -> Result<String, String> {
 
 fn encode_object(obj: &Map<String, Value>) -> Result<String, String> {
     let mut keys: Vec<&String> = obj.keys().filter(|k| k.as_str() != "sig").collect();
-    keys.sort_by(|a, b| utf16(a).cmp(&utf16(b)));
+    keys.sort_by_key(|k| utf16(k));
 
     let mut out = String::from("{");
     for (i, k) in keys.iter().enumerate() {

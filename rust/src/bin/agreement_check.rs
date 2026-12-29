@@ -68,7 +68,6 @@ fn main() {
     check("transport_key_i2r", &i2r, o["transport_key_i2r"].as_str().unwrap());
     check("transport_key_r2i", &r2i, o["transport_key_r2i"].as_str().unwrap());
 
-    drop(check);
     if fails > 0 {
         eprintln!("{fails} agreement output(s) mismatched");
         exit(1);

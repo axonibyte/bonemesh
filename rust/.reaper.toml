@@ -11,7 +11,15 @@ exec = "container"
 [build]
 # rust:1-bookworm, pinned by manifest-list digest.
 image = "docker.io/library/rust@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922"
-cmd = "CARGO_HOME=\"$REAPER_CACHE_CARGO\" cargo build --offline"
+# Clippy runs here, warnings as errors, before the build. Nothing ran it before,
+# and seven findings had accumulated by 3.4.0. --keep-going lists them all in one
+# run: without it clippy stops at the first crate that fails, which hid four of
+# the seven behind the first three.
+# It is static, so it belongs in the build step; it cannot go in [run], whose
+# container does not keep what this one installs. The pinned image ships rustc
+# and cargo without clippy, so rustup adds the clippy built for this image's own
+# toolchain: the lint version moves only when the image digest does.
+cmd = "rustup component add clippy && CARGO_HOME=\"$REAPER_CACHE_CARGO\" cargo clippy --offline --all-targets --keep-going -- -D warnings && CARGO_HOME=\"$REAPER_CACHE_CARGO\" cargo build --offline"
 cache = ["cargo"]
 
 [run]

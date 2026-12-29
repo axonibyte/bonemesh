@@ -114,7 +114,11 @@ fn send_mid_returns_the_id_and_false_when_the_destination_is_not_routable() {
     let alpha = Node::start(config(&root_priv, &root_pub, "alpha"), 0).unwrap();
 
     let (mid, went) = alpha.send_mid("nowhere", json!({"m": "queued"}));
-    assert_eq!(mid.len(), 32, "an unroutable send lost its mid, so its expiry nak cannot be correlated");
+    assert_eq!(
+        mid.len(),
+        32,
+        "an unroutable send lost its mid, so its expiry nak cannot be correlated"
+    );
     assert!(!went, "send_mid said a message with no route went");
 
     alpha.kill();
