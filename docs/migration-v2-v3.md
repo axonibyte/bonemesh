@@ -85,6 +85,32 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   Within a single version there is no such caveat: the 49-cell interop matrix sends
   96 KB in every pair.
 
+## Notes for 3.4.0
+
+- **Nothing on the wire changed.** `v` stays 3, no pinned vector moves, and a
+  mixed 3.3.x/3.4.0 mesh interoperates.
+
+- **The mid-returning send now returns the id together with whether the
+  message went, in all seven ports (D30).** `protocol.md` §6 now pins it: the
+  same boolean `send` returns, beside the id, in every case — handed on,
+  queued, refused, or over a §0 bound. Go (`SendM`), Python (`send_mid`) and JS
+  (`sendMid`) already did; the other four change signature, so a caller there
+  needs a one-line edit:
+
+  | Port | Before | 3.4.0 |
+  |---|---|---|
+  | Rust | `send_mid(..) -> Option<String>` | `-> (String, bool)` |
+  | Java | `String sendMid(..)` | `Node.SendResult sendMid(..)`, with `mid()` and `ok()` |
+  | PHP | `sendMid(..): ?string` | `sendMid(..): array` — `[$mid, $ok]` |
+  | Elixir | `{:ok, mid}` | `{mid, ok}` |
+
+  Why it matters: with retry disabled (`BONEMESH_RETRY_MAX_MS=0`) a message
+  that did not go is never queued and no `nak` ever names its id, so in those
+  four ports a caller holding only the id waited for an answer that would
+  never come. Rust also returned `None` for a message over a §0 bound, the one
+  permanent failure; it now returns the id and `false`, as every other port
+  always did.
+
 ## Notes for 3.3.4
 
 - **Nothing on the wire changed, except one new nak reason.** `v` stays 3 and no
