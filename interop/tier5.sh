@@ -62,12 +62,9 @@ for d in "$here"/drivers/*.sh; do
 done
 echo "implementations under test:$impls"
 
-free_port() {
-  p=34500
-  while :; do
-    if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&- 3<&-; p=$((p + 1)); else echo "$p"; return; fi
-  done
-}
+# shellcheck source=interop/ports.sh
+. "$here/ports.sh"
+next_port=34500
 
 peer() {
   "$faultpeer" --host 127.0.0.1 --port "$port" --mesh "$mesh" \
@@ -80,7 +77,7 @@ fail=0
 results=""
 
 for impl in $impls; do
-  port=$(free_port)
+  port=$(free_port "$next_port"); next_port=$((port + 1))
   out="$work/out-$impl.txt"
   : > "$out"
   issue_node "$impl"
@@ -90,11 +87,7 @@ for impl in $impls; do
     --id-pub "$work/one.pub" --id-priv "$work/one.priv" --out "$out" --seconds 40 &
   listener=$!
 
-  tries=0
-  while ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do
-    tries=$((tries + 1)); [ "$tries" -gt 100 ] && break; sleep 0.1
-  done
-  exec 3>&- 3<&- 2>/dev/null || true
+  wait_bind "$port" || echo "  tier 5 [$impl]: the listener never bound port $port in 60 s" >&2
 
   # Fault battery.
   for s in $faults; do

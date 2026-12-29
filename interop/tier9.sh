@@ -87,12 +87,8 @@ set -- $impls
 nimpls=$#
 echo "fleet:$impls ($nimpls nodes)"
 
-free_port() {
-  p=${1:-35300}
-  while :; do
-    if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&- 3<&-; p=$((p + 1)); else echo "$p"; return; fi
-  done
-}
+# shellcheck source=interop/ports.sh
+. "$here/ports.sh"
 impl_at() { i=0; for x in $impls; do [ "$i" = "$1" ] && { echo "$x"; return; }; i=$((i + 1)); done; }
 
 # Start a listener for one impl (issuing its member cert the first time).
@@ -109,7 +105,6 @@ start_listener() {
     --out "$work/out-$impl.txt" --seconds 400 &
   rm -f "$work/dead-$impl"
 }
-wait_bind() { t=0; while ! (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null; do t=$((t + 1)); [ "$t" -gt 250 ] && break; sleep 0.1; done; exec 3>&- 3<&- 2>/dev/null || true; }
 
 # One authenticated send of {"probe":TAG} to impl's listener.
 auth_send() {
@@ -141,7 +136,7 @@ for impl in $impls; do
   : > "$work/expect-$impl.txt"
   start_listener "$impl" "$port"
 done
-for impl in $impls; do wait_bind "$(cat "$work/port-$impl")"; done
+for impl in $impls; do wait_bind "$(cat "$work/port-$impl")" || echo "  tier 9 [$impl]: the listener never bound in 60 s" >&2; done
 echo "fleet up; running $rounds seeded rounds"
 
 # Deterministic action plan from the seed: "action target" per line.
@@ -179,7 +174,7 @@ echo "$plan" | while read -r action target; do
     3) # RESTART
       if [ -f "$work/dead-$impl" ]; then
         start_listener "$impl" "$(cat "$work/port-$impl")"
-        wait_bind "$(cat "$work/port-$impl")"
+        wait_bind "$(cat "$work/port-$impl")" || echo "  tier 9 [$impl]: the restarted listener never bound in 60 s" >&2
         echo "  r$round RESTART $impl"
       fi
       ;;

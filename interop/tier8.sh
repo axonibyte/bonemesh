@@ -85,28 +85,23 @@ issue() { # label driver
 }
 issue alpha "$r_alpha"; issue bravo "$r_bravo"; issue charlie "$r_charlie"; issue delta "$r_delta"
 
-free_port() {
-  p=${1:-35100}
-  while :; do
-    if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&- 3<&-; p=$((p + 1)); else echo "$p"; return; fi
-  done
-}
-wait_bind() { t=0; while ! (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null; do t=$((t + 1)); [ "$t" -gt 250 ] && break; sleep 0.1; done; exec 3>&- 3<&- 2>/dev/null || true; }
+# shellcheck source=interop/ports.sh
+. "$here/ports.sh"
 common() { printf -- '--mesh %s --root-pub %s --cert %s --id-pub %s --id-priv %s' "$mesh" "$work/ca/root.pub" "$work/$1.cert.json" "$work/$1.pub" "$work/$1.priv"; }
 
 outC="$work/charlie.out"; : > "$outC"
 routesA="$work/alpha.routes"
 
-portB=$(free_port)
+portB=$(free_port 35100)
 portD=$(free_port $((portB + 1)))
 echo "starting relay bravo (:$portB, $r_bravo)"
 # shellcheck disable=SC2046
 "$here/drivers/$r_bravo.sh" listen --port "$portB" $(common bravo) --out "$work/bravo.out" --seconds 90 &
-wait_bind "$portB"
+wait_bind "$portB" || echo "  tier 8: the listener never bound port $portB in 60 s" >&2
 echo "starting relay delta (:$portD, $r_delta)"
 # shellcheck disable=SC2046
 "$here/drivers/$r_delta.sh" listen --port "$portD" $(common delta) --out "$work/delta.out" --seconds 90 &
-wait_bind "$portD"
+wait_bind "$portD" || echo "  tier 8: the listener never bound port $portD in 60 s" >&2
 
 echo "starting charlie (dest, $r_charlie) and alpha (sender, $r_alpha), both dialing both relays"
 # shellcheck disable=SC2046

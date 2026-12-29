@@ -36,12 +36,9 @@ SECONDS_UP=${TIER14_SECONDS:-25}
 export BONEMESH_SEND_HWM_BYTES=${TIER14_HWM:-65536}   # a small mark so the flood crosses it at once
 export BONEMESH_RETRY_MAX_MS=${BONEMESH_RETRY_MAX_MS:-10000}   # short, so an expired nak is observed inside the arm
 
-free_port() {
-  p=34900
-  while :; do
-    if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&- 3<&-; p=$((p + 1)); else echo "$p"; return; fi
-  done
-}
+# shellcheck source=interop/ports.sh
+. "$here/ports.sh"
+next_port=34900
 
 # --- the oracle ---------------------------------------------------------------------------
 # usage: oracle RESULTS ARRIVALS ACKS BYTES ARM   (ARM = live | dead)
@@ -123,7 +120,7 @@ done
 
 run_arm() { # $1 = live | dead
   arm=$1; kill_after=0; [ "$arm" = dead ] && kill_after=$((COUNT / 3))
-  port=$(free_port); out="$work/$arm.arrivals.jsonl"; res="$work/$arm.results.jsonl"; acks="$work/$arm.acks.jsonl"
+  port=$(free_port "$next_port"); next_port=$((port + 1)); out="$work/$arm.arrivals.jsonl"; res="$work/$arm.results.jsonl"; acks="$work/$arm.acks.jsonl"
   : > "$out"; : > "$res"; : > "$acks"
   "$PY" listen --port "$port" --mesh "$mesh" --root-pub "$work/ca/root.pub" --cert "$work/one.cert.json" \
     --id-pub "$work/one.pub" --id-priv "$work/one.priv" --out "$out" --seconds $((SECONDS_UP + 8)) >"$work/$arm.listen.log" 2>&1 &
@@ -132,9 +129,7 @@ run_arm() { # $1 = live | dead
   # is up, SIGCONT after the last send): without that, whether the backlog crosses the
   # mark is a race against how fast the listener reads, and a fast host never crosses it.
   stall=0; [ "$arm" = live ] && stall=$lpid
-  tries=0
-  while ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do tries=$((tries + 1)); [ "$tries" -gt 100 ] && break; sleep 0.1; done
-  exec 3>&- 3<&- 2>/dev/null || true
+  wait_bind "$port" || echo "  tier 14 [$arm]: the listener never bound port $port in 60 s" >&2
   "$PY" flood --mesh "$mesh" --root-pub "$work/ca/root.pub" --cert "$work/two.cert.json" \
     --id-pub "$work/two.pub" --id-priv "$work/two.priv" --host 127.0.0.1 --port "$port" --to one \
     --count "$COUNT" --bytes "$BYTES" --kill-after "$kill_after" --stall-pid "$stall" --results "$res" --acks "$acks" --seconds "$SECONDS_UP" >"$work/$arm.flood.log" 2>&1 || true

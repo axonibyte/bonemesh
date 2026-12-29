@@ -82,8 +82,17 @@ issue() { # label driver
 # guest's /bin/sh, has no /dev/tcp), so a probe-based free_port would hand out
 # the same base port to every scenario and they would collide. Handing out a
 # fresh incrementing port per call is portable and collision-free within a run.
-PORT=37100
-next_port() { PORT=$((PORT + 1)); echo "$PORT"; }
+#
+# The counter lives in a file, not a variable: every caller is `port=$(next_port)`,
+# and a command substitution is a subshell, so a variable increment never reached
+# the parent and EVERY scenario was handed 37101. Implementations that set
+# SO_REUSEADDR rebound it through TIME_WAIT and hid that; Elixir, the first to
+# join the guest run without it, failed rekey/idle/probe-death with :eaddrinuse.
+echo 37100 > "$work/next-port"
+next_port() { p=$(($(cat "$work/next-port") + 1)); echo "$p" > "$work/next-port"; echo "$p"; }
+# Self-test the allocator the way the scenarios call it, before any scenario runs.
+p1=$(next_port); p2=$(next_port)
+[ "$p1" != "$p2" ] || { echo "tier 10: next_port handed out $p1 twice -- every scenario would share one port"; exit 1; }
 # wait_bind blocks until a real TCP connect to the port succeeds — the node is
 # then truly listening, so a dialer (mesh/connect dials once and exits on
 # failure) never races ahead of the bind. /dev/tcp is a bash builtin and the

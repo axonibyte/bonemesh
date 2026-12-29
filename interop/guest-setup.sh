@@ -8,10 +8,9 @@
 # PHP 8.5 (+sodium), and Rust. Node 24 comes from NodeSource (apt's Node 22
 # bundles an OpenSSL without ML-KEM/ML-DSA). Python 3 comes from apt with uv from
 # Astral, because the Python port's post-quantum primitives come from the
-# `cryptography` wheel rather than from the stdlib. Erlang/Elixir are attempted
-# from the Erlang Solutions repo for an OTP with the native PQC API (apt's OTP
-# 27.3 lacks it); if that install does not land, the Elixir node is left out of
-# the guest run and the omission is logged — never silently dropped.
+# `cryptography` wheel rather than from the stdlib. Erlang/OTP 28 and Elixir come
+# as prebuilt, checksum-pinned archives from builds.hex.pm (apt's OTP 27.3 lacks
+# the native PQC API), and the install proves ML-DSA works before it counts.
 set -eu
 
 export DEBIAN_FRONTEND=noninteractive
@@ -54,14 +53,50 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 command -v uv >/dev/null 2>&1 || log "WARNING: uv did not install; the Python driver will be skipped and logged"
 
-# Elixir is deliberately NOT installed here. The node needs Erlang/OTP 28 for the
-# native ML-DSA/ML-KEM crypto API; ubuntu-26.04 apt ships OTP 27.3 (which lacks
-# that API — verified: :crypto.generate_key(:mldsa65,...) raises), and Erlang
-# Solutions has no 26.04 suite yet. Building OTP 28 from source on every
-# ephemeral guest is too costly for a routine gate. Elixir's cross-language
-# interop is fully covered by the seven-language matrix on the driver (which has
-# OTP 28); the netem tiers here run the other five. The runners health-probe each
-# driver and log the skip, so this exclusion is explicit, never silent.
+# Erlang/OTP 28 and Elixir, from builds.hex.pm. The node needs OTP 28 for the
+# native ML-DSA/ML-KEM crypto API; ubuntu-26.04 apt ships OTP 27.3, which lacks
+# it (:crypto.generate_key(:mldsa65, []) raises). Until 3.4.0 Elixir was left out
+# of this guest for that reason, so the netem tiers, the corpus checks and the
+# API-surface check ran six implementations here and Elixir's cross-language
+# interop rested on a matrix nobody ran routinely. hex.pm now publishes OTP
+# built for ubuntu-26.04, so this is a download and not a source build.
+#
+# Both archives are pinned by version AND by the sha256 hex.pm lists in its own
+# builds.txt; a mismatch aborts the guest build rather than installing something
+# else. Unlike uv above, a failure here is fatal (set -e), like apt and Node: a
+# battery that silently loses an implementation is the defect being fixed.
+OTP_VSN=28.5.0.11
+OTP_SHA=dd27cb26c2a6985ab82ee1a39f5ea26ad767710b79c3b5389f75f45a1dc6e5e1
+ELIXIR_VSN=1.19.7
+ELIXIR_SHA=3e76be45d819bc65f238c308ad29bcc91e06effeb6508a92f57dd65f48371e5c
+if ! erl -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().' 2>/dev/null | grep -q '^28$'; then
+  log "erlang/otp $OTP_VSN from builds.hex.pm"
+  apt-get install -y -qq unzip >/dev/null
+  t=$(mktemp -d)
+  curl -fsSL -o "$t/otp.tar.gz" "https://builds.hex.pm/builds/otp/amd64/ubuntu-26.04/OTP-$OTP_VSN.tar.gz"
+  echo "$OTP_SHA  $t/otp.tar.gz" | sha256sum -c - >/dev/null
+  rm -rf /usr/local/lib/erlang && mkdir -p /usr/local/lib/erlang
+  tar xzf "$t/otp.tar.gz" -C /usr/local/lib/erlang --strip-components=1
+  (cd /usr/local/lib/erlang && ./Install -minimal /usr/local/lib/erlang >/dev/null)
+  for b in erl erlc escript; do ln -sf "/usr/local/lib/erlang/bin/$b" "/usr/local/bin/$b"; done
+  rm -rf "$t"
+fi
+if ! elixir --version 2>/dev/null | grep -q "^Elixir $ELIXIR_VSN "; then
+  log "elixir $ELIXIR_VSN (otp-28) from builds.hex.pm"
+  t=$(mktemp -d)
+  curl -fsSL -o "$t/elixir.zip" "https://builds.hex.pm/builds/elixir/v$ELIXIR_VSN-otp-28.zip"
+  echo "$ELIXIR_SHA  $t/elixir.zip" | sha256sum -c - >/dev/null
+  rm -rf /usr/local/lib/elixir && mkdir -p /usr/local/lib/elixir
+  unzip -q "$t/elixir.zip" -d /usr/local/lib/elixir
+  for b in elixir elixirc iex mix; do ln -sf "/usr/local/lib/elixir/bin/$b" "/usr/local/bin/$b"; done
+  rm -rf "$t"
+fi
+# The point of OTP 28 is the PQC API, so prove it rather than trusting a version
+# string: an OTP whose crypto NIF links an OpenSSL without ML-DSA would install
+# cleanly and then fail every handshake.
+erl -noshell -eval 'try crypto:generate_key(mldsa65, []) of {_, _} -> io:format("ok~n") catch C:E -> io:format("~p:~p~n", [C, E]) end, halt().' \
+  | grep -qx ok || { log "FATAL: OTP $OTP_VSN installed but crypto cannot generate an ML-DSA-65 key"; exit 1; }
+log "otp $OTP_VSN: crypto generates ML-DSA-65 keys"
 
 log "toolchain versions present:"
 java -version 2>&1 | head -1 || true
@@ -74,6 +109,11 @@ uv --version 2>/dev/null || true
 elixir --version 2>/dev/null | tail -1 || true
 openssl version || true
 tc -V 2>/dev/null || true
+
+log "compiling the Elixir node once, up front"
+# Same reason as the binaries below: a cold compile inside a health probe reads
+# as an unavailable driver. deps is empty, so this needs no network.
+(cd elixir && MIX_ENV=dev mix compile >/dev/null)
 
 log "building the Java jar (node + interop driver) once, up front"
 (cd java && ./gradlew --no-daemon --quiet shadowJar)

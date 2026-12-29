@@ -45,12 +45,9 @@ ca() { "$cabin" "$@" >/dev/null 2>&1; }
 # helper builds above already do; the developer driver has no bare "go".
 sh "$here/ensure-bin.sh" go bonemesh-ca
 
-free_port() {
-  p=34800
-  while :; do
-    if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&- 3<&-; p=$((p + 1)); else echo "$p"; return; fi
-  done
-}
+# shellcheck source=interop/ports.sh
+. "$here/ports.sh"
+next_port=34800
 
 fail=0
 
@@ -88,18 +85,14 @@ ca issue --root-priv "$work/ca/root.priv" --root-pub "$work/ca/root.pub" --mesh 
 "$here/drivers/$B.sh" keygen --id-pub "$work/two.pub" --id-priv "$work/two.priv"
 ca issue --root-priv "$work/ca/root.priv" --root-pub "$work/ca/root.pub" --mesh "$mesh" --label two --key "$work/two.pub" --days 1 --out "$work/two.cert.json"
 
-port=$(free_port)
+port=$(free_port "$next_port"); next_port=$((port + 1))
 out="$work/out-partition.txt"
 : > "$out"
 "$here/drivers/$A.sh" listen --port "$port" --mesh "$mesh" \
   --root-pub "$work/ca/root.pub" --cert "$work/one.cert.json" \
   --id-pub "$work/one.pub" --id-priv "$work/one.priv" --out "$out" --seconds 40 &
 listener=$!
-tries=0
-while ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do
-  tries=$((tries + 1)); [ "$tries" -gt 100 ] && break; sleep 0.1
-done
-exec 3>&- 3<&- 2>/dev/null || true
+wait_bind "$port" || echo "  tier 6: the listener never bound port $port in 60 s" >&2
 
 connect_send() {
   "$here/drivers/$B.sh" connect --mesh "$mesh" \
