@@ -47,11 +47,13 @@ defmodule Bonemesh.Node do
   def send(node, to, payload), do: GenServer.call(node, {:send, to, payload})
 
   @doc """
-  Sends like `send/3` but returns `{:ok, mid}` (the message id, for correlating
-  the ack/nak delivered to an ack listener). It always returns `{:ok, mid}`,
-  also when the message was queued or refused, and does not say whether it went:
-  with retry disabled a message that did not go gets no nak naming this id, so
-  a caller that must know uses `send/3`.
+  Sends like `send/3` but returns `{mid, ok}`: the message id, for correlating
+  the ack/nak delivered to an ack listener, together with `send/3`'s answer
+  (protocol.md §6, 3.4.0). Both halves come back in every case -- handed on,
+  queued for retry, refused, or over a §0 bound. The flag matters most with
+  retry disabled, where a message that did not go gets no nak naming this id.
+
+  Until 3.4.0 this returned `{:ok, mid}` whether or not the message went.
   """
   def send_mid(node, to, payload), do: GenServer.call(node, {:send_mid, to, payload})
 
@@ -229,13 +231,13 @@ defmodule Bonemesh.Node do
   end
 
   def handle_call({:send_mid, to, payload}, _from, s) do
-    # The id comes back even when the destination is not routable yet and the message
-    # was queued for bounded retry (F2). This used to reply :error in that case, which
-    # broke the very correlation send_mid exists for: a queued message whose lifetime
-    # expires produces a synthesized nak{reason: "expired"} naming its mid, and a
-    # caller that never received the mid cannot match it.
-    {_ok, mid, s} = do_send(s, to, payload)
-    {:reply, {:ok, mid}, s}
+    # The id comes back in every case, with send's answer beside it (protocol.md §6,
+    # 3.4.0). A queued message still needs its id: its lifetime can expire into a
+    # synthesized nak{reason: "expired"} naming it. And the flag is the only answer
+    # a caller gets with retry disabled, where no nak follows a message that did
+    # not go.
+    {ok, mid, s} = do_send(s, to, payload)
+    {:reply, {mid, ok}, s}
   end
 
   def handle_call({:send_with_ttl, to, payload, ttl}, _from, s) do

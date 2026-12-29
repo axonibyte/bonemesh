@@ -244,20 +244,25 @@ public final class Node {
   }
 
   /**
-   * Sends an application payload and returns its message id, so a caller can
-   * correlate the ack or nak later delivered to {@link #addAckListener} against
-   * the message it answers (protocol.md &sect;7).
+   * Sends an application payload and returns its message id together with
+   * {@link #send}'s answer, so one call both correlates the ack or nak later
+   * delivered to {@link #addAckListener} and says whether the message went
+   * (protocol.md &sect;6, 3.4.0).
    *
-   * <p>The id is returned whether or not the message went. With retry disabled a
-   * message that did not go is not queued and no nak will name this id; a caller
-   * that must know whether it went uses {@link #send}.</p>
+   * <p>Both halves come back in every case: handed on, queued for bounded
+   * retry, refused, or over a &sect;0 bound. The flag matters most with retry
+   * disabled, where a message that did not go is not queued and no nak will
+   * ever name this id.</p>
+   *
+   * <p>Until 3.4.0 this returned the id alone, so a caller could not tell a
+   * message that went from one that never would.</p>
    *
    * @param to the destination label
    * @param payload the application payload
-   * @return the message id
+   * @return the message id and whether every segment was handed to a next hop now
    */
-  public String sendMid(String to, JSONObject payload) {
-    return sendInternal(to, payload, Messages.DEFAULT_TTL).mid;
+  public SendResult sendMid(String to, JSONObject payload) {
+    return sendInternal(to, payload, Messages.DEFAULT_TTL);
   }
 
   // Package-visible: send with an explicit initial TTL so a test can force a
@@ -316,7 +321,14 @@ public final class Node {
     return link != null && link.outbox().queuedBytes() >= tunables.sendHwmBytes;
   }
 
-  private record SendResult(String mid, boolean ok) { }
+  /**
+   * What {@link #sendMid} returns: the message id, and whether every segment of
+   * the message was handed to a next hop now -- {@link #send}'s answer.
+   *
+   * @param mid the message id, for correlating a later ack or nak
+   * @param ok true if the whole message was handed to a next hop now
+   */
+  public record SendResult(String mid, boolean ok) { }
 
   // An origin data message awaiting retry (F2): re-tried each heartbeat with
   // exponential backoff until it lands or its lifetime is spent.

@@ -339,6 +339,14 @@ measures **real round-trip time**:
   which is false, while the queue may still deliver it when a route appears. A
   caller that needs to know the outcome rather than the attempt uses the ack
   (§7).
+- **The mid-returning send (3.4.0)** returns the message id **together with**
+  that same boolean, in every case — handed on, queued, refused, or over a §0
+  bound. One call therefore both correlates the later `ack`/`nak` and says
+  whether the message went, which matters most with retry disabled, where a
+  false is followed by no `nak` at all (§7). Each port shapes the pair in its
+  own idiom (a tuple, a record, a two-element array), but neither half is ever
+  withheld: a port that returned only the id, or nothing, left its callers
+  unable to tell a message that went from one that never will.
 - **Relay** is hop-by-hop: a relaying node decrypts the transport frame from the
   previous hop, and re-encrypts the same inner message (decrementing `ttl`) to
   the next hop's session. This is the trust model of `security.md` §7 — members

@@ -242,25 +242,23 @@ impl Node {
     /// boolean is the whole answer: a false is followed by no nak and no later
     /// delivery -- neither "queue-full" nor "expired" is ever synthesized for it.
     pub fn send(&self, to: &str, payload: Value) -> bool {
-        matches!(self.send_segments(to, payload), Some((_, true)))
+        self.send_segments(to, payload).1
     }
 
     /// Send that also returns the message id, so a caller can correlate the ack/nak
     /// delivered to `add_ack_listener` (protocol.md §7).
     ///
-    /// The id is returned even when the destination is not routable yet and the
-    /// message was queued for bounded retry (F2). It used to return None in that
-    /// case, which broke the very correlation the method exists for: a queued
-    /// message whose lifetime expires produces a synthesized `nak{reason:"expired"}`
-    /// naming its mid, and a caller that never received the mid cannot match it.
-    /// Returning None also made "not routable yet" indistinguishable from "over a §0
-    /// bound", which is a permanent failure.
+    /// Returns the id together with [`Node::send`]'s boolean, in every case --
+    /// handed on, queued for bounded retry (F2), refused, or over a §0 bound
+    /// (protocol.md §6, 3.4.0). The flag matters most with retry disabled
+    /// (`BONEMESH_RETRY_MAX_MS=0`): a false is then followed by no nak naming this
+    /// id, so the flag is the only answer the caller will get.
     ///
-    /// With retry disabled (`BONEMESH_RETRY_MAX_MS=0`) a message that did not go
-    /// is not queued and no nak will name this id; use [`Node::send`] when the
-    /// caller needs to know whether it went.
-    pub fn send_mid(&self, to: &str, payload: Value) -> Option<String> {
-        self.send_segments(to, payload).map(|(mid, _)| mid)
+    /// Until 3.4.0 this returned `Option<String>`: the id alone, and None for a
+    /// message over a §0 bound, so a caller could not tell a message that went
+    /// from one that never would.
+    pub fn send_mid(&self, to: &str, payload: Value) -> (String, bool) {
+        self.send_segments(to, payload)
     }
 
     // The one application send path: the mid, and whether every segment was
@@ -276,20 +274,20 @@ impl Node {
     // link can run over the mark by at most one message. Relayed data is held to
     // the mark too (handle_data, nak "congested"); the node's own control frames
     // bypass it, so the read side never waits and D26 cannot return.
-    fn send_segments(&self, to: &str, payload: Value) -> Option<(String, bool)> {
+    fn send_segments(&self, to: &str, payload: Value) -> (String, bool) {
         let mid = message::new_mid();
         // Over a §0 bound means no conforming destination would reassemble it, so
         // the caller is told locally rather than the mesh carrying a message that
-        // cannot arrive (§6.1, Bounds).
-        // Over a §0 bound is the one permanent failure, and the only case that
-        // yields None: nothing was emitted and nothing will be.
-        let segments = chunk::split(&mid, &self.inner.config.label, to, message::DEFAULT_TTL, payload).ok()?;
+        // cannot arrive (§6.1, Bounds): nothing was emitted and nothing will be.
+        let Ok(segments) = chunk::split(&mid, &self.inner.config.label, to, message::DEFAULT_TTL, payload) else {
+            return (mid, false);
+        };
         let nh = self.inner.table.lock().unwrap().next_hop(to);
         let nh = match nh {
             Some(nh) if !over_mark(&self.inner, &nh) => nh,
             _ => {
                 enqueue_retry_all(&self.inner, to, &segments);
-                return Some((mid, false));
+                return (mid, false);
             }
         };
         // A link that dies part-way through still takes the rest as one unit:
@@ -297,9 +295,9 @@ impl Node {
         let failed: Vec<Value> = segments.into_iter().filter(|msg| !send_to_link(&self.inner, &nh, msg)).collect();
         if !failed.is_empty() {
             enqueue_retry_all(&self.inner, to, &failed);
-            return Some((mid, false));
+            return (mid, false);
         }
-        Some((mid, true))
+        (mid, true)
     }
 
     /// Send with an explicit initial TTL — used by tests to force a relay to
@@ -376,7 +374,7 @@ impl Node {
 
         targets
             .iter()
-            .filter(|to| matches!(self.send_segments(to, payload.clone()), Some((_, true))))
+            .filter(|to| self.send_segments(to, payload.clone()).1)
             .count()
     }
 
@@ -2146,7 +2144,7 @@ mod hwm_tests {
         let _far = stuck_link(&n, "peer");
         over_the_mark(&n, "peer");
         fill(&n, "peer", RETRY_QUEUE_MAX - 1);
-        let mid = n.send_mid("peer", multi(2)).expect("within §0");
+        let (mid, _) = n.send_mid("peer", multi(2));
         assert_eq!(pending(&n, "peer"), RETRY_QUEUE_MAX - 1, "part of a message the queue could not hold whole was kept");
         assert_eq!(nak_of(&acks, "queue-full")["mid"], json!(mid));
     }

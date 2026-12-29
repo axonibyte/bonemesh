@@ -191,7 +191,7 @@ defmodule Bonemesh.HwmTest do
     for i <- 1..63, do: refute(Node.send(node, "peer", %{"i" => i}))
     assert pending(node, "peer") == 63, "precondition: queue holds #{pending(node, "peer")}, want 63"
 
-    {:ok, mid} = Node.send_mid(node, "peer", multi(2))
+    {mid, false} = Node.send_mid(node, "peer", multi(2))
     assert pending(node, "peer") == 63, "part of a message the queue could not hold whole was kept"
     assert nak_of("queue-full")["mid"] == mid
   end

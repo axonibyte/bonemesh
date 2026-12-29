@@ -147,6 +147,27 @@ test('D27: below the mark the whole message goes', function () {
     assertTrue($b >= 2 * Chunk::MAX_SEGMENT_BYTES, "only $b bytes reached the link: the message was cut at the mark");
 });
 
+// sendMid returns the mid together with send's answer, in every case (protocol.md
+// §6, 3.4.0). Until 3.4.0 it returned the mid alone, so a caller could not tell a
+// message that went from one that never would. Each arm also checks the mid, which
+// is what correlates a later ack, nak{expired} or nak{queue-full}.
+test('3.4.0: sendMid returns the mid and send\'s answer, in every case', function () {
+    [$node, $ref] = hw_node(HW_ON + ['sendHwm' => 1]);
+    [$id] = hw_stuck($node, $ref, 'peer');
+    [$mid, $ok] = $node->sendMid('peer', hw_multi(2));
+    assertEq(32, strlen($mid), 'a mid is 32 hex characters');
+    assertTrue($ok === true, 'sendMid said a message handed to the link did not go');
+    assertTrue(hw_out($node, $ref, $id) > 0, 'precondition: the message did not reach the link');
+
+    [$mid, $ok] = $node->sendMid('nowhere', ['m' => 'queued']);
+    assertEq(32, strlen($mid), 'an unroutable send lost its mid, so its expiry nak cannot be correlated');
+    assertTrue($ok === false, 'sendMid said a message with no route went');
+
+    [$mid, $ok] = $node->sendMid('peer', ['blob' => str_repeat('x', Chunk::MAX_REASSEMBLY_BUFFER + 1)]);
+    assertEq(32, strlen($mid), 'a mid is 32 hex characters, also for a refused message');
+    assertTrue($ok === false, 'sendMid said a message over a §0 bound went');
+});
+
 // At or over the mark none of the message goes to the link, all of it waits in
 // the retry queue, and the send reports false. Asserted from both sides: the
 // queue holds every segment, and the link got no byte.
@@ -182,7 +203,7 @@ test('D27: a message the queue cannot hold whole is refused and reported', funct
         assertTrue(!$node->send('peer', ['i' => $i]), 'a single send over the mark was taken');
     }
     assertEq(63, hw_pending($node, $ref, 'peer'), 'precondition: queue does not hold 63');
-    $mid = $node->sendMid('peer', hw_multi(2));
+    [$mid] = $node->sendMid('peer', hw_multi(2));
     assertEq(63, hw_pending($node, $ref, 'peer'), 'part of a message the queue could not hold whole was kept');
     assertEq([['nak', 'queue-full', $mid]], array_map(fn ($a) => [$a['type'], $a['reason'], $a['mid']], $acks),
         'the refusal was not reported to the ack listener');

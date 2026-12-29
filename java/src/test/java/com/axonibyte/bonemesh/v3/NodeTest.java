@@ -8,6 +8,7 @@
 package com.axonibyte.bonemesh.v3;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -175,8 +176,12 @@ public class NodeTest {
     alpha.addAckListener(a -> { ack.set(a); got.countDown(); });
 
     alpha.connect("127.0.0.1", beta.port());
-    String mid = alpha.sendMid("beta", new JSONObject().put("m", "hi"));
+    Node.SendResult sent = alpha.sendMid("beta", new JSONObject().put("m", "hi"));
+    String mid = sent.mid();
 
+    // The flag says it went (protocol.md §6, 3.4.0); the ack is the second,
+    // independent witness that it did.
+    assertTrue(sent.ok(), "sendMid said a message to a connected peer did not go");
     assertTrue(await(got, 5000), "origin never received an ack for its delivered message");
     assertEquals("ack", ack.get().optString("type"), "expected an ack");
     assertEquals(mid, ack.get().optString("mid"), "ack mid must match the sent mid");
@@ -240,6 +245,29 @@ public class NodeTest {
     // accessor the interop convergence tier reads.
     assertEquals("beta", alpha.routeTable().get("gamma"),
         "alpha's route to gamma should be via beta");
+  }
+
+  // sendMid returns the id together with send's answer, in every case (protocol.md
+  // §6, 3.4.0). Not routable yet: the id comes back, because the queued message's
+  // expiry nak names it, and the flag is false, because nothing went.
+  @Test void sendMidReturnsTheIdAndFalseWhenTheDestinationIsNotRoutable() throws Exception {
+    setUpRoot();
+    Node alpha = node("alpha");
+    Node.SendResult sent = alpha.sendMid("nowhere", new JSONObject().put("m", "queued"));
+    assertEquals(32, sent.mid().length(), "an unroutable send lost its mid, so its expiry nak cannot be correlated");
+    assertFalse(sent.ok(), "sendMid said a message with no route went");
+  }
+
+  // Over a §0 bound is the one permanent failure: nothing is emitted, ever. Until
+  // 3.4.0 this port returned only the id, so a caller could not tell this case
+  // from a message that went.
+  @Test void sendMidReturnsTheIdAndFalseForAMessageOverABound() throws Exception {
+    setUpRoot();
+    Node alpha = node("alpha");
+    String blob = "x".repeat(com.axonibyte.bonemesh.v3.message.Chunker.MAX_REASSEMBLY_BUFFER + 1);
+    Node.SendResult sent = alpha.sendMid("nowhere", new JSONObject().put("blob", blob));
+    assertEquals(32, sent.mid().length(), "a mid is 32 hex characters, also for a refused message");
+    assertFalse(sent.ok(), "sendMid said a message over a §0 bound went");
   }
 
   // F2: a message sent while its destination is unroutable is delivered once a

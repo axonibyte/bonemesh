@@ -194,15 +194,16 @@ final class Node
         return $ok;
     }
 
-    // send that also returns the message id, so a caller can correlate the
-    // ack/nak delivered to an onAck listener (protocol.md §7). The mid is always
-    // returned, even when there is no route yet (the message is queued for retry).
-    // It does not say whether the message went: with retry disabled one that did
-    // not go gets no nak naming this mid, so a caller that must know uses send.
-    public function sendMid(string $to, $payload): ?string
+    // send that also returns the message id, so one call both correlates the
+    // ack/nak delivered to an onAck listener and says whether the message went
+    // (protocol.md §6, 3.4.0). Returns [mid, ok], where ok is send's answer, in
+    // every case: handed on, queued for retry, refused, or over a §0 bound. The
+    // flag matters most with retry disabled, where a message that did not go gets
+    // no nak naming this mid. Until 3.4.0 this returned the mid alone.
+    /** @return array{0:string,1:bool} the mid and whether it was handed to a next hop now */
+    public function sendMid(string $to, $payload): array
     {
-        [$mid, ] = $this->sendInternal($to, $payload);
-        return $mid;
+        return $this->sendInternal($to, $payload);
     }
 
     /** @return array{0:string,1:bool} the mid and whether it was handed to a next hop now */

@@ -43,7 +43,9 @@ fn ack_reaches_origin_listener() {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut mid = None;
     while Instant::now() < deadline {
-        if let Some(m) = alpha.send_mid("beta", json!({"m": "hi"})) {
+        // The flag says the message went (protocol.md §6, 3.4.0); the ack below is
+        // the second, independent witness that it did.
+        if let (m, true) = alpha.send_mid("beta", json!({"m": "hi"})) {
             mid = Some(m);
             break;
         }
@@ -100,25 +102,36 @@ fn nak_names_the_failing_relay_not_the_destination() {
     gamma.kill();
 }
 
-// send_mid returns the message id even when the destination is not routable yet
-// (protocol.md §7).
+// send_mid returns the message id together with send's answer, in every case
+// (protocol.md §6, 3.4.0).
 //
-// This port used to return None in that case, which broke the correlation the method
-// exists for: the queued message's lifetime expires and produces a synthesized
-// nak{reason:"expired"} naming its mid, and a caller that never received the mid
-// cannot match it to anything. None is now reserved for the one permanent failure --
-// a payload over a §0 bound, which is never emitted at all.
+// Not routable yet: the id still comes back, because the queued message's lifetime
+// expires into a synthesized nak{reason:"expired"} naming it, and a caller without
+// the id cannot match that nak. The flag is false, because nothing went.
 #[test]
-fn send_mid_returns_the_id_even_when_the_destination_is_not_routable() {
+fn send_mid_returns_the_id_and_false_when_the_destination_is_not_routable() {
     let (root_pub, root_priv) = crypto::mldsa87_generate();
     let alpha = Node::start(config(&root_priv, &root_pub, "alpha"), 0).unwrap();
 
-    let mid = alpha.send_mid("nowhere", json!({"m": "queued"}));
-    assert!(
-        mid.is_some(),
-        "an unroutable send lost its mid, so its expiry nak cannot be correlated"
-    );
-    assert_eq!(mid.as_deref().map(str::len), Some(32), "a mid is 32 hex characters");
+    let (mid, went) = alpha.send_mid("nowhere", json!({"m": "queued"}));
+    assert_eq!(mid.len(), 32, "an unroutable send lost its mid, so its expiry nak cannot be correlated");
+    assert!(!went, "send_mid said a message with no route went");
+
+    alpha.kill();
+}
+
+// Over a §0 bound is the one permanent failure: nothing is emitted and nothing ever
+// will be. Until 3.4.0 this port returned None here and only the id elsewhere, so a
+// caller could not tell this case from a message that went.
+#[test]
+fn send_mid_returns_the_id_and_false_for_a_message_over_a_bound() {
+    let (root_pub, root_priv) = crypto::mldsa87_generate();
+    let alpha = Node::start(config(&root_priv, &root_pub, "alpha"), 0).unwrap();
+
+    let blob = "x".repeat(bonemesh::chunk::MAX_REASSEMBLY_BUFFER + 1);
+    let (mid, went) = alpha.send_mid("nowhere", json!({ "blob": blob }));
+    assert_eq!(mid.len(), 32, "a mid is 32 hex characters, also for a refused message");
+    assert!(!went, "send_mid said a message over a §0 bound went");
 
     alpha.kill();
 }

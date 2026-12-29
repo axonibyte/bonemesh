@@ -113,17 +113,24 @@ defmodule Bonemesh.NodeTest do
     assert Node.send(alpha, "beta", %{"blob" => blob})
     assert :ok == await_data(&(&1["blob"] == blob), 10_000)
   end
-  # send_mid returns the message id even when the destination is not routable yet
-  # (protocol.md §7).
-  #
-  # This port used to reply :error in that case, which broke the correlation send_mid
-  # exists for: the queued message's lifetime expires and produces a synthesized
-  # nak{reason: "expired"} naming its mid, and a caller that never received the mid
-  # cannot match it to anything.
-  test "send_mid returns the id even when the destination is not routable", ctx do
+  # send_mid returns the message id together with send's answer, in every case
+  # (protocol.md §6, 3.4.0). Not routable yet: the id comes back, because the queued
+  # message's expiry nak names it, and the flag is false, because nothing went.
+  test "send_mid returns the id and false when the destination is not routable", ctx do
     alpha = start_node(ctx, "alpha")
-    assert {:ok, mid} = Node.send_mid(alpha, "nowhere", %{"m" => "queued"})
-    assert is_binary(mid) and byte_size(mid) == 32, "a mid is 32 hex characters"
+    {mid, ok} = Node.send_mid(alpha, "nowhere", %{"m" => "queued"})
+    assert is_binary(mid) and byte_size(mid) == 32, "an unroutable send lost its mid"
+    assert ok == false, "send_mid said a message with no route went"
+  end
+
+  # Over a §0 bound is the one permanent failure: nothing is emitted, ever. Until
+  # 3.4.0 this port replied {:ok, mid} here as for a message that went.
+  test "send_mid returns the id and false for a message over a bound", ctx do
+    alpha = start_node(ctx, "alpha")
+    blob = String.duplicate("x", Bonemesh.Chunk.max_reassembly_buffer() + 1)
+    {mid, ok} = Node.send_mid(alpha, "nowhere", %{"blob" => blob})
+    assert is_binary(mid) and byte_size(mid) == 32, "a mid is 32 hex characters, also for a refused message"
+    assert ok == false, "send_mid said a message over a §0 bound went"
   end
 
 end

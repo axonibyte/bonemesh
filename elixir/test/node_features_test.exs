@@ -150,7 +150,8 @@ defmodule Bonemesh.NodeFeaturesTest do
   end
 
   # F6: the destination's ack reaches the origin's ack listener, correlated by
-  # the mid send_mid returned.
+  # the mid send_mid returned. send_mid's flag says the message went (protocol.md
+  # §6, 3.4.0); the ack is the second, independent witness that it did.
   test "ack reaches the origin ack listener", ctx do
     alpha = start_node(ctx, "alpha")
     beta = start_node(ctx, "beta")
@@ -181,10 +182,10 @@ defmodule Bonemesh.NodeFeaturesTest do
     deadline = System.monotonic_time(:millisecond) + 15_000
     do_send = fn do_send ->
       case Node.send_mid(node, to, payload) do
-        {:ok, mid} ->
+        {mid, true} ->
           mid
 
-        :error ->
+        {_mid, false} ->
           if System.monotonic_time(:millisecond) >= deadline do
             flunk("never routable to #{to}")
           else

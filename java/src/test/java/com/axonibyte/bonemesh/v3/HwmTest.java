@@ -111,7 +111,7 @@ public final class HwmTest {
     Object lk = stuckLink(n, "peer");
     overTheMark(lk);
     fill(n, "peer", 63);
-    String mid = n.sendMid("peer", multi(2));
+    String mid = n.sendMid("peer", multi(2)).mid();
     assertEquals(63, pending(n, "peer"), "part of a message the queue could not hold whole was kept");
     assertEquals(mid, nakOf(acks, "queue-full").getString("mid"));
   }
