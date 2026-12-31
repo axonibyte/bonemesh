@@ -25,16 +25,16 @@ revisited deliberately:
 | "Readable in flight" | Plain JSON at the protocol layer under channel encryption, plus a spec'd session-key logging hook (à la `SSLKEYLOGFILE`) and a bundled inspector tool that decodes live traffic during development. |
 | PHP scope | Full routing node, same peer status as the other five. |
 | Testing | Each language folder is its own reaper tenant (verified: reaper's CLI treats the manifest's directory as the project tree, so subdirectory tenants work today with no reaper changes). A root-level tenant runs the multiprotocol interop suite. All testing follows reaper's testing-methodology.md. |
-| Baseline | Fast-forward `main` to `dev` (d807d83). It is strictly ahead (Java 17, NPE fix #3, crypto prototype). The Kyber/AES prototype is superseded by the v3 security layer, not extended. |
+| Baseline | Fast-forward `main` to `dev` (21978b0). It is strictly ahead (Java 17, NPE fix #3, crypto prototype). The Kyber/AES prototype is superseded by the v3 security layer, not extended. |
 | Docs | A parallel workstream from day one, not a phase. |
 
 ## 2. Branch triage (current state of the repo)
 
 - `main` @ ad684ca (2022-01-02) — 10 commits **behind** dev. Not the newest work.
-- `dev` @ d807d83 (2023-04-04) — strictly ahead of main; contains the Java 17
+- `dev` @ 21978b0 (2023-04-04) — strictly ahead of main; contains the Java 17
   bump, the #3 NPE fix, removal of the Maven Central upload workflow, and the
   encrypted-messages prototype (round-3 Kyber-1024 via BouncyCastle PQC + AES/GCM).
-- `feature/sync-topology-overhaul` @ d807d83 — identical to dev, zero unique
+- `feature/sync-topology-overhaul` @ 21978b0 — identical to dev, zero unique
   commits. Stale pointer; flag for deletion (remote branch deletion needs
   owner sign-off).
 

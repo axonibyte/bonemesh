@@ -45,7 +45,7 @@ on:
     # module needs a second tag that Go's resolver can read.
     #
     # The history here is a filter that matched nothing: this was `['v*']` while
-    # every tag in the repository is bare, so the release job added in 7fc6752
+    # every tag in the repository is bare, so the release job added in 2977249
     # could never fire, though that commit describes it as running "on every
     # tag". The agreement step 200 lines below has always accepted both `3.3.2`
     # and `v3.3.2`; the trigger contradicted it. KEEP THE TWO IN STEP -- if that
@@ -56,6 +56,34 @@ on:
   workflow_dispatch:
 
 jobs:
+  authorship:
+    # Issue #15: every commit, and every release tag's tagger, must be
+    # Caleb L. Power <cpower@axonibyte.com>. The other jobs clone one commit
+    # deep, which hides exactly the history this checks, so this job fetches
+    # all of it (blobless: identities live in commits, not files).
+    runs-on: freebsd-15-jail
+    timeout-minutes: 10
+    steps:
+      - name: every commit is Caleb L. Power's
+        run: |
+          set -o pipefail
+          repo="${GITHUB_SERVER_URL:-https://forge.axonibyte.com}/${GITHUB_REPOSITORY}.git"
+          timeout 300 git clone --quiet --bare --filter=blob:none "$repo" src.git
+          case "${GITHUB_REF:-}" in
+            refs/pull/*)
+              pr=${GITHUB_REF#refs/pull/}; pr=${pr%%/*}
+              timeout 180 git --git-dir=src.git fetch --quiet --filter=blob:none origin "refs/pull/${pr}/head:refs/check/head"
+              rev=refs/check/head ;;
+            refs/tags/*)
+              timeout 180 git --git-dir=src.git fetch --quiet --filter=blob:none origin "+${GITHUB_REF}:${GITHUB_REF}"
+              rev="${GITHUB_REF}" ;;
+            *)
+              rev="refs/heads/${GITHUB_REF_NAME:-main}" ;;
+          esac
+          git --git-dir=src.git --work-tree=. checkout --quiet "$rev" -- ci/check-authorship.sh
+          sh ci/check-authorship.sh --self-test
+          sh ci/check-authorship.sh src.git "$rev"
+
   impls:
     runs-on: freebsd-15-jail
     timeout-minutes: 60
