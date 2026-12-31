@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
+import ipaddress
 import json
+import socket
 import sys
 import time
 
@@ -35,6 +38,25 @@ HEARTBEAT_S = 1.0
 # stopped reading (the same 5000 ms the JS port's closeAfterFlush uses, D23/D26).
 FLUSH_DEADLINE_S = 5.0
 RETRY_QUEUE_MAX = 64
+
+# Socket behavior, protocol.md §3.1. Every value is set explicitly rather than
+# inherited from asyncio or the kernel, because those defaults differ by runtime
+# and a peer must not be able to tell the ports apart by them.
+#
+# The listen backlog requested. The kernel caps it at its own maximum, so every
+# port ends with the same queue the host allows.
+LISTEN_BACKLOG = 65535
+# One deadline for a whole dial: resolution and every address attempt share it.
+DIAL_DEADLINE_S = 5.0
+# The wildcard bound when Config.listen_host is unset, and the IPv4 wildcard it
+# falls back to on a host with no IPv6.
+DEFAULT_LISTEN_HOST = "::"
+FALLBACK_LISTEN_HOST = "0.0.0.0"
+# The errors that mean "this host has no IPv6", and so permit the fallback.
+# Exactly the three §3.1 names. EPROTONOSUPPORT is what FreeBSD's socreate()
+# returns for socket(AF_INET6) inside a jail that has no IPv6
+# (prison_check_af): without it a default node cannot start on such a host.
+NO_IPV6_ERRNOS = frozenset({errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT})
 
 
 def _now() -> int:
@@ -61,17 +83,144 @@ class FrameError(Exception):
 
 
 class Config:
-    """Everything a node needs to prove who it is."""
+    """Everything a node needs to prove who it is, and where it listens.
 
-    __slots__ = ("label", "mesh", "root_public", "cert", "id_private")
+    ``listen_host`` is the address the listener binds (protocol.md §3.1). Unset
+    (None) means ``::`` dual-stack, falling back to ``0.0.0.0`` only on a host
+    with no IPv6; an address set here is bound as given or the start fails.
+    """
+
+    __slots__ = ("label", "mesh", "root_public", "cert", "id_private", "listen_host")
 
     def __init__(self, label: str, mesh: str, root_public: bytes, cert: dict,
-                 id_private: bytes) -> None:
+                 id_private: bytes, *, listen_host: str | None = None) -> None:
         self.label = label
         self.mesh = mesh
         self.root_public = root_public
         self.cert = cert
         self.id_private = id_private
+        self.listen_host = listen_host
+
+
+def _tune_stream(sock) -> None:
+    """TCP_NODELAY on, SO_KEEPALIVE off: every accepted and dialed socket (§3.1).
+
+    Both are set here so neither rests on a runtime's choice -- and asyncio
+    would not set TCP_NODELAY on these sockets anyway: its own call requires
+    ``sock.proto == IPPROTO_TCP``, and a socket made with proto 0 (every one
+    here, and every one accepted from them) reports 0. Frames are whole lines written at once, so Nagle only delays them;
+    liveness is the protocol's own probe (§7), not a kernel keepalive.
+    """
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 0)
+
+
+def _literal(host: str):
+    """The address family of an IP literal, or None for a name."""
+    try:
+        return socket.AF_INET6 if ipaddress.ip_address(host).version == 6 else socket.AF_INET
+    except ValueError:
+        return None
+
+
+def _bind_listener(host: str, port: int, new_socket=socket.socket) -> socket.socket:
+    """One listening socket on ``host``: SO_REUSEADDR before bind, IPV6_V6ONLY
+    cleared on any IPv6 socket, LISTEN_BACKLOG requested.
+
+    A literal is bound without a lookup; a name is resolved and its first
+    address bound. ``new_socket`` is a seam for the suite: it lets a test hand
+    in a socket that already has a platform's other defaults (FreeBSD's
+    v6only=1), to prove they are overridden rather than relied on.
+    """
+    family = _literal(host)
+    if family is None:
+        family, _, _, _, addr = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)[0]
+    else:
+        addr = (host, port)
+    sock = new_socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        sock.bind(addr)
+        sock.listen(LISTEN_BACKLOG)
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _listener(listen_host: str | None, port: int, bind=_bind_listener) -> socket.socket:
+    """The §3.1 listen-address decision. ``bind`` is a seam for the suite.
+
+    Unset binds ``::``; only if that fails because the host has no IPv6 does it
+    bind ``0.0.0.0``. A host the caller set never falls back, and no other
+    failure (a port in use, say) is mistaken for a missing IPv6.
+    """
+    if listen_host is not None:
+        return bind(listen_host, port)
+    try:
+        return bind(DEFAULT_LISTEN_HOST, port)
+    except OSError as e:
+        if e.errno not in NO_IPV6_ERRNOS:
+            raise
+    return bind(FALLBACK_LISTEN_HOST, port)
+
+
+async def _resolve(host: str, port: int) -> list:
+    """(family, sockaddr) pairs for a dial, in the resolver's order.
+
+    A literal is used in place and never handed to the resolver (D29: dialled as
+    that IP); a name goes through getaddrinfo.
+    """
+    family = _literal(host)
+    if family is not None:
+        return [(family, (host, port))]
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [(fam, addr) for fam, _, _, _, addr in infos]
+
+
+async def _attempt(family, addr) -> socket.socket:
+    """One connect to one address, tuned before the SYN goes out."""
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        _tune_stream(sock)
+        await asyncio.get_running_loop().sock_connect(sock, addr)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+async def _dial(host: str, port: int, *, deadline_s: float | None = None,
+                resolve=None, attempt=None) -> socket.socket:
+    """Connect to ``host`` per §3.1: resolve, then each address in the resolver's
+    order, one at a time (no Happy Eyeballs), all under ONE deadline -- each
+    attempt may use whatever of it remains; it is never divided between
+    addresses. ``resolve`` and ``attempt`` are seams for the suite.
+
+    Raises TimeoutError when the deadline passes, else the last attempt's error.
+    The defaults are looked up at call time, so the suite can replace them on
+    the module and observe Node.connect going through this function.
+    """
+    deadline_s = DIAL_DEADLINE_S if deadline_s is None else deadline_s
+    resolve = resolve or _resolve
+    attempt = attempt or _attempt
+    loop = asyncio.get_running_loop()
+    async with asyncio.timeout_at(loop.time() + deadline_s):
+        addrs = await resolve(host, port)
+        last: OSError | None = None
+        for family, addr in addrs:
+            try:
+                return await attempt(family, addr)
+            except OSError as e:
+                last = e
+        if last is None:
+            raise OSError(f"{host}: no addresses to dial")
+        raise last
 
 
 class _Link:
@@ -143,9 +292,16 @@ class Node:
     @classmethod
     async def start(cls, config: Config, port: int) -> "Node":
         node = cls(config)
-        node.server = await asyncio.start_server(
-            node._respond, host="0.0.0.0", port=port, limit=TRANSPORT_CAP * 2
-        )
+        sock = _listener(config.listen_host, port)
+        # backlog is passed again because asyncio's Server re-listens every socket
+        # it is given, with its own default of 100, when it starts serving.
+        try:
+            node.server = await asyncio.start_server(
+                node._respond, sock=sock, backlog=LISTEN_BACKLOG, limit=TRANSPORT_CAP * 2
+            )
+        except BaseException:
+            sock.close()
+            raise
         node._hb_task = node._spawn(node._heartbeat())
         return node
 
@@ -403,7 +559,12 @@ class Node:
 
     async def connect(self, host: str, port: int) -> str:
         """Dial a peer and complete the BMX handshake. Returns its label."""
-        reader, writer = await asyncio.open_connection(host, port, limit=TRANSPORT_CAP * 2)
+        sock = await _dial(host, port)
+        try:
+            reader, writer = await asyncio.open_connection(sock=sock, limit=TRANSPORT_CAP * 2)
+        except BaseException:
+            sock.close()
+            raise
         # A dial that fails anywhere past this point must close the socket before
         # it propagates. Without this a rejected handshake leaks a file
         # descriptor per attempt -- and tier 9's nemesis churn dials with a
@@ -500,6 +661,7 @@ class Node:
                                  self.cfg.cert, self.cfg.id_private)
         self._handshaking.add(writer)
         try:
+            _tune_stream(writer.get_extra_info("socket"))
             m1 = await _read_frame(reader, HANDSHAKE_CAP)
             writer.write(hs.read_message1_write_message2(m1))
             await writer.drain()

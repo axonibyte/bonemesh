@@ -76,7 +76,10 @@ def config(f: dict) -> Config:
     id_private = base64.b64decode(read_text(f["id-priv"]).strip())
     cert = json.loads(read_text(f["cert"]))
     # The node's own label comes from its certificate, never from a flag.
-    return Config(cert["label"], f["mesh"], root_public, cert, id_private)
+    # --listen-host is optional on every mode (each one starts a listener);
+    # absent, the node binds its default, :: dual-stack (protocol.md §3.1).
+    return Config(cert["label"], f["mesh"], root_public, cert, id_private,
+                  listen_host=f.get("listen-host"))
 
 
 def seconds(f: dict) -> float:
