@@ -129,7 +129,7 @@ are observable from outside and therefore fixed.
 | Behavior | Required |
 |---|---|
 | Listen address | Configurable through the node's own API (`listen_host`, spelled in each language's convention). **Default `::` with `IPV6_V6ONLY` off**, so one socket accepts IPv6 and IPv4 (as v4-mapped) peers. `IPV6_V6ONLY` is cleared explicitly: FreeBSD defaults it on. |
-| No IPv6 on the host | Only when `listen_host` is **unset** and binding `::` fails because the host has no IPv6 (`EAFNOSUPPORT` or `EADDRNOTAVAIL`), the node binds `0.0.0.0` instead. An address the caller set is bound as given or the start fails; it never falls back. |
+| No IPv6 on the host | Only when `listen_host` is **unset** and binding `::` fails because the host has no IPv6 (`EAFNOSUPPORT`, `EADDRNOTAVAIL`, or `EPROTONOSUPPORT`, which a FreeBSD jail without `ip6` returns from `socket(AF_INET6)`), the node binds `0.0.0.0` instead. These three and no others: any other bind error fails the start. An address the caller set is bound as given or the start fails; it never falls back. |
 | `SO_REUSEADDR` | **On**, on the listening socket, set before bind. A node restarted on its port binds through `TIME_WAIT`. |
 | Listen backlog | **65535** requested. The kernel caps it at its own maximum (`somaxconn`, `kern.ipc.soacceptqueue`), so every implementation ends with the same queue the host allows, which is also what Go's listener asks for. |
 | `TCP_NODELAY` | **On**, on every accepted and every dialed socket. Frames are whole lines written at once; Nagle only delays them. |

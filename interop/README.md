@@ -55,6 +55,9 @@ every driver.
   base64 of the raw ML-DSA-87 root public key; `cert` is the JSON membership
   certificate; `id-pub`/`id-priv` are base64 of the raw ML-DSA-65 node keys;
   `message` is a JSON payload object.
+- `--listen-host H` (optional, on every mode that starts a listener) binds the
+  node's listener to `H` instead of the default dual-stack `::`
+  (`spec/protocol.md` §3.1). Tier 15 drives it.
 - `mesh` is a third mode used by the convergence tier: it dials several
   `--peers` (`host:port,host:port`), optionally streams `--message` to
   `--send-to`, and dumps its routing table to `--routes`.
@@ -139,10 +142,21 @@ health-probed with `keygen`. It is the shared launcher the seven
   against synthetic logs. Dedup and routing convergence are routing-layer
   properties covered by tier 8 and are not re-asserted here.
 
+- **`tier15.sh`** — sockets behave the same in every implementation
+  (`spec/protocol.md` §3.1). From outside each process, the way a peer sees it:
+  a default listener accepts both an IPv4 and an IPv6 peer; its listen queue is
+  the host's maximum; nothing it accepts or dials carries a kernel keepalive; it
+  binds its port through a `TIME_WAIT` the tier makes and proves live;
+  `--listen-host 127.0.0.1` refuses `::1`;
+  it dials an IPv6 literal; and a dial into a black hole gives up after 5 s,
+  measured against the driver's own start-up time. `TCP_NODELAY` is invisible
+  from outside, so each language's unit suite reads it back instead. Needs Linux
+  `ss` + iptables + ip6tables as root; elsewhere it no-ops loudly.
+
 The runners **discover drivers and health-probe each one**, keeping only the
 implementations whose toolchain is present and logging every skip. So the same
-scripts run seven-wide on the driver and, on the interop guest (which lacks
-Erlang/OTP 28), six-wide with Elixir logged as skipped — never silently.
+scripts run seven-wide on the driver and on the interop guest, and any driver
+whose toolchain is missing is logged as skipped — never silently.
 
 ## The interop reaper tenant
 
@@ -151,11 +165,10 @@ on an `ubuntu-26.04` guest, syncing the whole repo. `interop/guest-setup.sh`
 provisions the toolchains — Java 25, Go 1.26, Rust, PHP 8.5, Node 24 (from
 NodeSource; apt's Node 22 bundles an OpenSSL without ML-KEM/ML-DSA), and Python 3
 with uv (the Python port's post-quantum primitives come from the `cryptography`
-wheel, not the stdlib), all over the guest's system OpenSSL 3.5 — plus `tc`/netem
-and iptables. The run gates the corpus checks, tier 3, the matrix, and tiers
-5–10. Elixir is not provisioned here: its node needs Erlang/OTP 28 for the native
-PQC API, which ubuntu-26.04 does not package; its interop is covered by the
-seven-language matrix on the driver (which has OTP 28).
+wheel, not the stdlib), all over the guest's system OpenSSL 3.5 — plus Erlang/OTP 28
+and Elixir as checksum-pinned archives (apt's OTP 27.3 lacks the native PQC API),
+`tc`/netem and iptables. The run gates the corpus checks, tier 3, the matrix, and
+tiers 5–10 and 12–15.
 
 ## Status and future work
 

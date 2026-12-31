@@ -27,6 +27,7 @@ the normative wire it is all checked against, see
 | 11 | Long-horizon soak — sustained churn with the features cycling, run once per release | **gated**, never in the standard battery |
 | 12 | Emitted-message conformance: every field a node actually puts on the wire is one the spec names | root interop tenant |
 | 13 | Public API parity: every implementation exposes the same callable surface, and nothing the protocol does not denote | root interop tenant |
+| 15 | Socket parity (`spec/protocol.md` §3.1): listen address, keepalive, address reuse, backlog and dial deadline read from outside each process; `TCP_NODELAY`, invisible from outside, is read back by each language's unit suite | root tenant, Linux guest only |
 
 Tiers 1, 2 and 4 live with each implementation; the byte-exact corpus comparison
 and tier 3 are shared but need the whole repository, so they live in `interop/`
