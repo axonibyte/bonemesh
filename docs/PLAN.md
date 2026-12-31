@@ -292,8 +292,8 @@ language-level concurrency).
    per-ecosystem publishing (Maven, crates.io, npm, hex.pm, Packagist, Go
    module path) at first v3 release, not before.
 5. **End-to-end payload protection** (signing/encrypting relayed payloads
-   against untrusted relays): explicitly deferred; message format reserves
-   room for it.
+   against untrusted relays): resolved as out of scope for v3 (decisions.md
+   #30). The message format still leaves room for it in a later major version.
 
 ## 9. Milestone summary
 

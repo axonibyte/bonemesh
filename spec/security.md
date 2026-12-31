@@ -305,9 +305,11 @@ file is now true rather than self-contradictory.
 - **A malicious *member*.** Trust is hop-by-hop: a relaying member decrypts a
   message and re-encrypts it to the next hop, so any member on a path sees the
   plaintext of messages it relays. Members are trusted for v3. End-to-end
-  payload protection against untrusted relays is **deferred** (decision #13);
-  the message format reserves room for a future end-to-end layer, but v3 does
-  not provide it. A suite name or doc that implies confidentiality *from other
+  payload protection against untrusted relays is **out of scope for v3**
+  (decisions #13 and #30): an application that needs confidentiality or
+  integrity from other members must protect the payload itself before
+  sending it. The message format still leaves room for a future end-to-end
+  layer, which would be a new major version. A suite name or doc that implies confidentiality *from other
   members* would be overclaiming — it is not there.
 - **Traffic analysis.** Message sizes and timing are not padded or obscured.
 - **Compromise of the root private key.** That is game over for the mesh by
