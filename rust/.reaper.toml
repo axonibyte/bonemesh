@@ -9,8 +9,11 @@ guests = ["ubuntu-26.04"]
 exec = "container"
 
 [build]
-# rust:1-bookworm, pinned by manifest-list digest.
-image = "docker.io/library/rust@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922"
+# rust:1.98.0-trixie, pinned by manifest-list digest. The same Rust as the
+# bookworm image this replaced; trixie because the Windows test step below needs
+# Wine 10: Rust's Windows std imports bcryptprimitives.dll (ProcessPrng), which
+# bookworm's Wine 8.0 does not provide, so no Windows test binary could start.
+image = "docker.io/library/rust@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959"
 # Clippy runs here, warnings as errors, before the build. Nothing ran it before,
 # and seven findings had accumulated by 3.4.0. --keep-going lists them all in one
 # run: without it clippy stops at the first crate that fails, which hid four of
@@ -19,13 +22,27 @@ image = "docker.io/library/rust@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfe
 # container does not keep what this one installs. The pinned image ships rustc
 # and cargo without clippy, so rustup adds the clippy built for this image's own
 # toolchain: the lint version moves only when the image digest does.
-cmd = "rustup component add clippy && CARGO_HOME=\"$REAPER_CACHE_CARGO\" cargo clippy --offline --all-targets --keep-going -- -D warnings && CARGO_HOME=\"$REAPER_CACHE_CARGO\" cargo build --offline"
+#
+# The crate must keep building for Windows (cal: every OS a Rust user would
+# reasonably target), and its Windows socket code is our own Winsock FFI, so it
+# is linted and built for x86_64-pc-windows-gnu as well: clippy on that target
+# sees code no Unix build compiles. The target's std comes from rustup; mingw-w64
+# links it.
+cmd = "set -e; rustup component add clippy; rustup target add x86_64-pc-windows-gnu; apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null; export CARGO_HOME=\"$REAPER_CACHE_CARGO\" CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc; cargo clippy --offline --all-targets --keep-going -- -D warnings; cargo clippy --offline --all-targets --keep-going --target x86_64-pc-windows-gnu -- -D warnings; cargo build --offline; cargo build --offline --tests --target x86_64-pc-windows-gnu"
 cache = ["cargo"]
 
 [run]
 # No pipe into tee: /bin/sh may be dash (no pipefail). Redirect, capture the
 # real status, echo the log, re-raise.
-cmd = "CARGO_HOME=\"$REAPER_CACHE_CARGO\" cargo test --offline > \"$REAPER_OUT\"/cargotest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/cargotest.log; exit $s"
+#
+# Then the same suite as a Windows program under Wine (Debian trixie's Wine 10,
+# 64-bit loader; the /usr/bin/wine wrapper wants a 32-bit Wine that is not
+# installed), with WINEPATH at mingw's runtime DLLs. This container does not keep what [build] installed, so the target
+# and Wine are installed again here. Wine runs Winsock over Linux sockets: it
+# proves our FFI's signatures, constants, layouts and the socket handoff, and
+# Windows' IPV6_V6ONLY-on default, but not a real Windows kernel's quirks.
+# Both suites always run; the step fails if either does.
+cmd = "export CARGO_HOME=\"$REAPER_CACHE_CARGO\"; cargo test --offline > \"$REAPER_OUT\"/cargotest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/cargotest.log; rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 wine64 >/dev/null; W=/usr/lib/wine/wine64; export WINEPATH=\"$(ls -d /usr/lib/gcc/x86_64-w64-mingw32/*-win32 | head -1);/usr/x86_64-w64-mingw32/lib\"; WINEDEBUG=-all $W wineboot --init >/dev/null 2>&1; CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=$W WINEDEBUG=-all cargo test --offline --no-fail-fast --target x86_64-pc-windows-gnu > \"$REAPER_OUT\"/winetest.log 2>&1; w=$?; cat \"$REAPER_OUT\"/winetest.log; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [sync]
 exclude = ["/target/"]
