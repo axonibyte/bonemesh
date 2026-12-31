@@ -148,7 +148,7 @@ defmodule Bonemesh.SocketTest do
     # 192.0.2.1 (TEST-NET-1) is no local address, so bind answers EADDRNOTAVAIL --
     # one of the very errors an unset host would fall back on.
     assert {:error, {:listen, :eaddrnotavail}} = Node.start_link(node_opts(ctx, "alpha", listen_host: "192.0.2.1"))
-    assert {:error, {:listen, {:bad_listen_host, "peer.example"}}} =
+    assert {:error, {:listen, {:listen_host_not_a_literal_ip_address, "peer.example"}}} =
              Node.start_link(node_opts(ctx, "alpha", listen_host: "peer.example"))
   end
 
@@ -228,6 +228,47 @@ defmodule Bonemesh.SocketTest do
       {:listen_called, port, ip} -> [{port, ip} | listen_calls()]
     after
       0 -> []
+    end
+  end
+
+  # Listen host (§3.1): a literal IP address, never a name, refused before any
+  # socket is made; the empty string means unset. The same vectors are in every
+  # port's suite, written out rather than shared.
+  @listen_hosts_accepted ["127.0.0.1", "0.0.0.0", "::", "::1", "2001:DB8::1", "1:2:3:4:5:6:1.2.3.4"]
+  @listen_hosts_refused [
+    "localhost",
+    "peer.example",
+    "127.1",
+    "01.2.3.4",
+    "1.2.3.256",
+    "1.2.3.4.5",
+    "[::1]",
+    "fe80::1%1",
+    "::ffff:127.0.0.1",
+    " 127.0.0.1",
+    "127.0.0.1 "
+  ]
+
+  test "a listen host is a literal IP address" do
+    for h <- @listen_hosts_accepted, do: assert({:ok, _} = Node.listen_address(h), "refused #{inspect(h)}")
+    for h <- @listen_hosts_refused, do: assert(Node.listen_address(h) == :error, "accepted #{inspect(h)}")
+    # Erlang's own address tuple is held to the same rule.
+    assert Node.listen_address({0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 1}) == :error
+  end
+
+  test "a listen host that is not a literal is refused before any socket" do
+    for h <- @listen_hosts_refused do
+      listen = scripted_listen(%{})
+      assert Node.open_listener(4711, h, listen) == {:error, {:listen_host_not_a_literal_ip_address, h}}
+      assert listen_calls() == [], "a bind was attempted for #{inspect(h)}"
+    end
+  end
+
+  test "an empty listen host is unset" do
+    for h <- ["", ~c""] do
+      listen = scripted_listen(%{@any6 => {:ok, :v6_socket}})
+      assert Node.open_listener(4711, h, listen) == {:ok, :v6_socket}
+      assert listen_calls() == [{4711, @any6}]
     end
   end
 

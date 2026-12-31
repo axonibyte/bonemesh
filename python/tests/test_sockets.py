@@ -286,6 +286,38 @@ def test_another_bind_failure_is_not_mistaken_for_missing_ipv6():
     assert binds.calls == ["::"]
 
 
+# Listen host (§3.1): a literal IP address, never a name, refused before any
+# socket is made; the empty string means unset. The same vectors are in every
+# port's suite, written out rather than shared.
+LISTEN_HOSTS_ACCEPTED = ["127.0.0.1", "0.0.0.0", "::", "::1", "2001:DB8::1", "1:2:3:4:5:6:1.2.3.4"]
+LISTEN_HOSTS_REFUSED = [
+    "localhost", "peer.example", "127.1", "01.2.3.4", "1.2.3.256", "1.2.3.4.5",
+    "[::1]", "fe80::1%1", "::ffff:127.0.0.1", " 127.0.0.1", "127.0.0.1 ",
+]
+
+
+@pytest.mark.parametrize("host", LISTEN_HOSTS_ACCEPTED)
+def test_a_literal_listen_host_is_accepted(host):
+    nodemod._listen_address(host)
+
+
+@pytest.mark.parametrize("host", LISTEN_HOSTS_REFUSED)
+def test_a_listen_host_that_is_not_a_literal_is_refused_before_any_socket(host):
+    binds = _Binds()
+    with pytest.raises(ValueError, match="not a literal IP address"):
+        nodemod._listener(host, 0, bind=binds)
+    assert binds.calls == [], "a bind was attempted"
+    # The real bind path refuses too, for a caller that reaches it directly.
+    with pytest.raises(ValueError, match="not a literal IP address"):
+        nodemod._bind_listener(host, 0)
+
+
+def test_an_empty_listen_host_is_unset():
+    binds = _Binds()
+    assert nodemod._listener("", 0, bind=binds) == "bound:::"
+    assert binds.calls == ["::"]
+
+
 @pytest.mark.parametrize("host", ["::", "127.0.0.1"])
 def test_a_listen_host_the_caller_set_never_falls_back(host):
     binds = _Binds(errno.EAFNOSUPPORT)

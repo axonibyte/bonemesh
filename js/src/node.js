@@ -166,10 +166,32 @@ function bindOnce(host, port, onConnection) {
   });
 }
 
+// Reads a listen host per protocol.md §3.1: a literal IPv4 or IPv6 address,
+// never a name, with no zone and not IPv4-mapped. net.isIP already refuses
+// brackets, spaces, shorthand IPv4 (127.1) and leading zeros, but accepts a
+// zone, so that is refused here; a mapped address is recognized from the
+// WHATWG URL parser's canonical IPv6 text (::ffff: and exactly two groups).
+// Returns the family (4 or 6), or throws.
+export function _listenAddress(host) {
+  const family = host.includes('%') ? 0 : net.isIP(host);
+  const mapped =
+    family === 6 && /^\[::ffff:[0-9a-f]{1,4}:[0-9a-f]{1,4}\]$/.test(new URL(`http://[${host}]/`).hostname);
+  if (family === 0 || mapped) {
+    throw new Error(
+      `listen host ${JSON.stringify(host)} is not a literal IP address (protocol.md 3.1: a listen host is never resolved)`,
+    );
+  }
+  return family;
+}
+
 // Binds the listener: an explicit host as given or not at all; an unset one as
 // dual-stack `::`, falling back to 0.0.0.0 only when the host has no IPv6.
+// The empty string means unset, as in every port.
 async function listenOn(listenHost, port, onConnection) {
-  if (listenHost != null && listenHost !== '') return bindOnce(listenHost, port, onConnection);
+  if (listenHost != null && listenHost !== '') {
+    _listenAddress(listenHost); // refused before any socket is made
+    return bindOnce(listenHost, port, onConnection);
+  }
   try {
     return await bindOnce('::', port, onConnection);
   } catch (e) {

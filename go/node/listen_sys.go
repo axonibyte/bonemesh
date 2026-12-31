@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"syscall"
 )
 
@@ -27,10 +26,7 @@ func listenTCP(ap netip.AddrPort) (net.Listener, error) {
 	opErr := func(err error) error {
 		return &net.OpError{Op: "listen", Net: network, Addr: net.TCPAddrFromAddrPort(ap), Err: err}
 	}
-	sa, err := sockaddr(ap)
-	if err != nil {
-		return nil, opErr(err)
-	}
+	sa := sockaddr(ap)
 	fd, err := socketOpen(v6)
 	if err != nil {
 		return nil, opErr(os.NewSyscallError("socket", err))
@@ -54,24 +50,12 @@ func listenTCP(ap netip.AddrPort) (net.Listener, error) {
 	return net.FileListener(f)
 }
 
-// sockaddr is ap as a syscall address. An IPv6 zone is an interface name or
-// index, as Go's own listen accepts it.
-func sockaddr(ap netip.AddrPort) (syscall.Sockaddr, error) {
+// sockaddr is ap as a syscall address. A listen host never has a zone
+// (listenAddr refuses one), so none is carried.
+func sockaddr(ap netip.AddrPort) syscall.Sockaddr {
 	a := ap.Addr()
 	if a.Is4() {
-		return &syscall.SockaddrInet4{Port: int(ap.Port()), Addr: a.As4()}, nil
+		return &syscall.SockaddrInet4{Port: int(ap.Port()), Addr: a.As4()}
 	}
-	sa := &syscall.SockaddrInet6{Port: int(ap.Port()), Addr: a.As16()}
-	if z := a.Zone(); z != "" {
-		if n, err := strconv.Atoi(z); err == nil {
-			sa.ZoneId = uint32(n)
-		} else {
-			ifi, err := net.InterfaceByName(z)
-			if err != nil {
-				return nil, err
-			}
-			sa.ZoneId = uint32(ifi.Index)
-		}
-	}
-	return sa, nil
+	return &syscall.SockaddrInet6{Port: int(ap.Port()), Addr: a.As16()}
 }

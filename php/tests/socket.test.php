@@ -155,6 +155,44 @@ test('socket: an explicit listen host never falls back', function () {
     }
 });
 
+// Listen host (§3.1): a literal IP address, never a name, refused before any
+// socket is made; the empty string means unset. The same vectors are in every
+// port's suite, written out rather than shared.
+const SK_LISTEN_HOSTS_ACCEPTED = ['127.0.0.1', '0.0.0.0', '::', '::1', '2001:DB8::1', '1:2:3:4:5:6:1.2.3.4'];
+const SK_LISTEN_HOSTS_REFUSED = [
+    'localhost', 'peer.example', '127.1', '01.2.3.4', '1.2.3.256', '1.2.3.4.5',
+    '[::1]', 'fe80::1%1', '::ffff:127.0.0.1', ' 127.0.0.1', '127.0.0.1 ',
+];
+
+test('socket: a listen host is a literal IP address', function () {
+    foreach (SK_LISTEN_HOSTS_ACCEPTED as $h) {
+        sk_static('listenAddress', [$h]);
+    }
+    foreach (SK_LISTEN_HOSTS_REFUSED as $h) {
+        assertThrows(fn () => sk_static('listenAddress', [$h]), "listen host \"$h\" accepted");
+    }
+});
+
+test('socket: a listen host that is not a literal is refused before any socket', function () {
+    foreach (SK_LISTEN_HOSTS_REFUSED as $h) {
+        $calls = [];
+        $msg = '';
+        try {
+            sk_static('listen', [$h, 0, sk_binder([], $calls)]);
+        } catch (\InvalidArgumentException $e) {
+            $msg = $e->getMessage();
+        }
+        assertTrue(str_contains($msg, 'not a literal IP address'), "listen host \"$h\": '$msg'");
+        assertEq([], $calls, "a bind was attempted for \"$h\"");
+    }
+});
+
+test('socket: an empty listen host is unset', function () {
+    $calls = [];
+    sk_static('listen', ['', 0, sk_binder([], $calls)]);
+    assertEq(['::'], $calls);
+});
+
 test('socket: an IPv6 literal is bracketed for the dial and the bind', function () {
     assertEq('tcp://[::1]:7001', sk_static('tcpAddress', ['::1', 7001]));
     assertEq('tcp://[::1]:7001', sk_static('tcpAddress', ['[::1]', 7001]));

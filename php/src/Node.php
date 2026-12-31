@@ -98,7 +98,8 @@ final class Node
     // the address to bind; unset means `::` with IPV6_V6ONLY cleared, so one
     // socket takes IPv6 and IPv4 (v4-mapped) peers alike. Only when it is unset
     // and the host has no IPv6 does the node bind 0.0.0.0 instead; an address the
-    // caller set is bound as given or the start fails.
+    // caller set is bound as given or the start fails. It must be a literal IP
+    // address: a name is refused, never resolved. The empty string means unset.
     public static function start(array $cfg, int $port): self
     {
         $node = new self($cfg);
@@ -132,6 +133,12 @@ final class Node
     /** @return resource */
     private static function listen(?string $host, int $port, callable $bind)
     {
+        if ($host === '') {
+            $host = null; // the empty string means unset, as in every port
+        }
+        if ($host !== null) {
+            self::listenAddress($host); // refused before any socket is made
+        }
         $tried = $host ?? '::';
         [$sock, $errno, $errstr] = $bind($tried, $port);
         if ($sock === false && $host === null && self::lacksIpv6((int) $errno)) {
@@ -142,6 +149,22 @@ final class Node
             throw new \RuntimeException("listen failed on $tried port $port: $errstr ($errno)");
         }
         return $sock;
+    }
+
+    // Reads a listen host per protocol.md §3.1: a literal IPv4 or IPv6 address,
+    // never a name, with no brackets, no zone and not IPv4-mapped. inet_pton
+    // never resolves, and refuses brackets, zones, spaces, shorthand IPv4 (127.1)
+    // and leading zeros; a mapped address (::ffff:a.b.c.d, ten zero bytes then
+    // ff ff) is refused here. Returns the packed address, or throws.
+    private static function listenAddress(string $host): string
+    {
+        $packed = @inet_pton($host);
+        if ($packed === false || (strlen($packed) === 16 && str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff"))) {
+            throw new \InvalidArgumentException(
+                "listen host \"$host\" is not a literal IP address (protocol.md 3.1: a listen host is never resolved)"
+            );
+        }
+        return $packed;
     }
 
     // Whether a failed bind of `::` means the host has no IPv6: EAFNOSUPPORT,
@@ -155,8 +178,8 @@ final class Node
     // Binds and listens with every §3.1 option set by the node itself, through
     // ext/sockets, before the bind: SO_REUSEADDR on, IPV6_V6ONLY off on an IPv6
     // socket, the backlog. The listener is then handed to the stream layer, which
-    // accepts and reads it as before. A host containing ':' is IPv6; any other
-    // is IPv4 (socket_bind resolves a name for the socket's family).
+    // accepts and reads it as before. The host is a literal (listenAddress has
+    // refused anything else): one containing ':' is IPv6, any other IPv4.
     //
     // $hasV6 is whether this PHP can make an IPv6 socket at all: one built
     // without IPv6 support defines no AF_INET6 (the FreeBSD CI runner's), which

@@ -46,19 +46,34 @@ pub(crate) fn listen_with(
     port: u16,
     mut bind: impl FnMut(SocketAddr) -> io::Result<TcpListener>,
 ) -> io::Result<TcpListener> {
-    match listen_host {
-        Some(host) => {
-            // An address the caller chose is bound as given or the start fails.
-            let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, format!("{host} resolved to no address"))
-            })?;
-            bind(addr)
-        }
+    // The empty string means unset in every implementation (§3.1).
+    match listen_host.filter(|h| !h.is_empty()) {
+        // An address the caller chose is bound as given or the start fails.
+        Some(host) => bind(SocketAddr::new(listen_addr(host)?, port)),
         None => match bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
             Err(e) if host_lacks_ipv6(&e) => bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
             other => other,
         },
     }
+}
+
+/// Reads a listen host per §3.1: a literal IPv4 or IPv6 address, never a name,
+/// refused before any socket is made. std's parser already refuses brackets,
+/// zones, spaces, shorthand IPv4 (`127.1`) and leading zeros; an IPv4-mapped
+/// IPv6 address is refused here.
+pub(crate) fn listen_addr(host: &str) -> io::Result<IpAddr> {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(a)) if a.to_ipv4_mapped().is_some() => Err(not_literal(host)),
+        Ok(ip) => Ok(ip),
+        Err(_) => Err(not_literal(host)),
+    }
+}
+
+fn not_literal(host: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("listen host {host:?} is not a literal IP address (protocol.md 3.1: a listen host is never resolved)"),
+    )
 }
 
 /// Sets the per-connection options §3.1 fixes, on an accepted or a dialed socket.
@@ -412,6 +427,59 @@ pub(crate) mod tests {
             assert_eq!(r.unwrap_err().raw_os_error(), Some(code));
             assert_eq!(*asked.borrow(), vec!["[::]:7000".parse::<SocketAddr>().unwrap()], "errno {code}");
         }
+    }
+
+    // Listen host (§3.1): a literal IP address, never a name, refused before any
+    // socket is made; the empty string means unset. The same vectors are in every
+    // port's suite, written out rather than shared.
+    const LISTEN_HOSTS_ACCEPTED: &[&str] = &["127.0.0.1", "0.0.0.0", "::", "::1", "2001:DB8::1", "1:2:3:4:5:6:1.2.3.4"];
+    const LISTEN_HOSTS_REFUSED: &[&str] = &[
+        "localhost",
+        "peer.example",
+        "127.1",
+        "01.2.3.4",
+        "1.2.3.256",
+        "1.2.3.4.5",
+        "[::1]",
+        "fe80::1%1",
+        "::ffff:127.0.0.1",
+        " 127.0.0.1",
+        "127.0.0.1 ",
+    ];
+
+    #[test]
+    fn listen_host_is_a_literal_address() {
+        for h in LISTEN_HOSTS_ACCEPTED {
+            assert!(listen_addr(h).is_ok(), "listen host {h:?} refused");
+        }
+        for h in LISTEN_HOSTS_REFUSED {
+            assert!(listen_addr(h).is_err(), "listen host {h:?} accepted, want refused");
+        }
+    }
+
+    #[test]
+    fn listen_host_refused_before_any_socket() {
+        for h in LISTEN_HOSTS_REFUSED {
+            let bound = Cell::new(false);
+            let r = listen_with(Some(h), 7000, |_| {
+                bound.set(true);
+                Err(os_err(k::EADDRINUSE))
+            });
+            assert!(!bound.get(), "listen host {h:?}: a bind was attempted, want a refusal before any socket");
+            let e = r.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "listen host {h:?}: {e}");
+            assert!(e.to_string().contains("not a literal IP address"), "listen host {h:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn empty_listen_host_is_unset() {
+        let asked = RefCell::new(Vec::new());
+        let _ = listen_with(Some(""), 7000, |a| {
+            asked.borrow_mut().push(a);
+            Err(os_err(k::EADDRINUSE))
+        });
+        assert_eq!(*asked.borrow(), vec!["[::]:7000".parse::<SocketAddr>().unwrap()]);
     }
 
     // Both options are set, not inherited: the socket starts with the opposite of

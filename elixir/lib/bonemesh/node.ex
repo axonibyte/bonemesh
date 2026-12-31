@@ -29,7 +29,9 @@ defmodule Bonemesh.Node do
   IPV6_V6ONLY off, so one socket takes IPv6 and IPv4 peers, and falls back to
   `0.0.0.0` only if the host has no IPv6. An address given here is bound as
   given or the start fails with `{:error, {:listen, reason}}`; it never falls
-  back.
+  back. A name, or any text that is not a literal IP address, is refused with
+  `{:error, {:listen, {:listen_host_not_a_literal_ip_address, host}}}`, never
+  resolved. The empty string means unset.
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -1247,6 +1249,9 @@ defmodule Bonemesh.Node do
   # fails. `listen` is a test seam: (port, ip) -> {:ok, socket} | {:error, reason}.
   def open_listener(port, listen_host, listen \\ &listen_on/2)
 
+  # The empty string means unset, as in every port (§3.1).
+  def open_listener(port, empty, listen) when empty in ["", ~c""], do: open_listener(port, nil, listen)
+
   def open_listener(port, nil, listen) do
     case listen.(port, @any6) do
       {:error, reason} when reason in @no_ipv6 -> listen.(port, @any4)
@@ -1257,24 +1262,34 @@ defmodule Bonemesh.Node do
   def open_listener(port, host, listen) do
     case listen_address(host) do
       {:ok, ip} -> listen.(port, ip)
-      :error -> {:error, {:bad_listen_host, host}}
+      :error -> {:error, {:listen_host_not_a_literal_ip_address, host}}
     end
   end
 
   defp listen_on(port, ip), do: :gen_tcp.listen(port, listen_opts(ip))
 
-  # A listen host is a literal address. A hostname is refused rather than resolved:
-  # which of its addresses to bind would be a choice §3.1 does not make.
-  defp listen_address(ip) when is_tuple(ip) and tuple_size(ip) in [4, 8], do: {:ok, ip}
+  @doc false
+  # A listen host per §3.1 is a literal IPv4 or IPv6 address, refused rather than
+  # resolved: which of a name's addresses to bind would be a choice §3.1 does not
+  # make. parse_strict_address refuses brackets, spaces, shorthand IPv4 (127.1)
+  # and leading zeros, but accepts a zone and drops it silently, so a `%` is
+  # refused here, as is an IPv4-mapped address (::ffff:a.b.c.d). An address
+  # tuple, Erlang's own literal, is held to the same rule.
+  def listen_address({0, 0, 0, 0, 0, 0xFFFF, _, _}), do: :error
+  def listen_address(ip) when is_tuple(ip) and tuple_size(ip) in [4, 8], do: {:ok, ip}
 
-  defp listen_address(host) when is_binary(host) or is_list(host) do
-    case :inet.parse_strict_address(if is_binary(host), do: String.to_charlist(host), else: host) do
-      {:ok, ip} -> {:ok, ip}
-      {:error, _} -> :error
+  def listen_address(host) when is_binary(host), do: listen_address(String.to_charlist(host))
+
+  def listen_address(host) when is_list(host) do
+    with false <- ?% in host,
+         {:ok, ip} <- :inet.parse_strict_address(host) do
+      listen_address(ip)
+    else
+      _ -> :error
     end
   end
 
-  defp listen_address(_), do: :error
+  def listen_address(_), do: :error
 
   @doc false
   # Dials `host`: every address it resolves to, in order, one attempt at a time and

@@ -222,8 +222,6 @@ func TestListenFallbackOnlyWhenUnsetAndNoIPv6(t *testing.T) {
 	}
 }
 
-type fakeListener struct{ net.Listener }
-
 // waitLink waits until n has a registered link to peer and returns its socket.
 func waitLink(t *testing.T, n *Node, peer string) *net.TCPConn {
 	t.Helper()

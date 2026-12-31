@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -44,6 +45,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import org.json.JSONObject;
 
@@ -147,7 +149,8 @@ public final class Node {
    * accepting IPv6 peers and IPv4 peers as v4-mapped, and only if this host has
    * no IPv6 on {@code 0.0.0.0} instead. A host given here is bound as given --
    * an IPv4 address on an IPv4-only socket -- or the start fails; it never falls
-   * back.</p>
+   * back. It must be a literal IP address: a name is refused, never resolved.
+   * The empty string means unset.</p>
    *
    * @param label this node's label
    * @param mesh the mesh identifier
@@ -158,6 +161,7 @@ public final class Node {
    * @param listenHost the address to listen on, or {@code null} for the default
    * @return the started node
    * @throws IOException if the server socket cannot be opened
+   * @throws IllegalArgumentException if {@code listenHost} is not a literal IP address
    */
   public static Node start(String label, String mesh, byte[] rootPublicKey,
       Certificate certificate, Signer identity, int port, String listenHost) throws IOException {
@@ -190,15 +194,43 @@ public final class Node {
 
   // The listener decision (protocol.md §3.1): an unset host binds ::, and falls
   // back to 0.0.0.0 only when that bind failed for want of IPv6. A host the
-  // caller gave is bound as given or the start fails.
+  // caller gave is bound as given or the start fails. The empty string means
+  // unset, as in every port.
   static ServerSocket listen(String listenHost, int port, Binder binder) throws IOException {
-    if(listenHost != null) return binder.bind(InetAddress.getByName(listenHost), port);
+    if(listenHost != null && !listenHost.isEmpty()) return binder.bind(listenAddress(listenHost), port);
     try {
       return binder.bind(InetAddress.getByAddress(new byte[16]), port);
     } catch(IOException e) {
       if(!lacksIPv6(e)) throw e;
       return binder.bind(InetAddress.getByAddress(new byte[4]), port);
     }
+  }
+
+  // Dotted-decimal IPv4 as protocol.md §3.1 fixes it: four parts, each 0-255,
+  // no leading zeros. InetAddress.ofLiteral alone also takes 127.1 and 01.2.3.4.
+  private static final Pattern IPV4_LITERAL = Pattern.compile(
+      "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}");
+
+  // Reads a listen host per protocol.md §3.1: a literal IPv4 or IPv6 address,
+  // never a name, with no brackets, no zone and not IPv4-mapped. Refused before
+  // any socket is made. ofLiteral never resolves; it accepts brackets and zones,
+  // and reads a mapped address as IPv4, so those are refused here.
+  static InetAddress listenAddress(String host) {
+    InetAddress a = null;
+    if(IPV4_LITERAL.matcher(host).matches()) {
+      a = InetAddress.ofLiteral(host);
+    } else if(host.indexOf(':') >= 0 && host.indexOf('[') < 0 && host.indexOf('%') < 0) {
+      try {
+        a = InetAddress.ofLiteral(host);
+      } catch(IllegalArgumentException e) {
+        a = null;
+      }
+      if(a instanceof Inet4Address) a = null; // ::ffff:a.b.c.d
+    }
+    if(a == null)
+      throw new IllegalArgumentException("listen host \"" + host
+          + "\" is not a literal IP address (protocol.md 3.1: a listen host is never resolved)");
+    return a;
   }
 
   // Whether a failed bind of :: means "this host has no IPv6": EAFNOSUPPORT,

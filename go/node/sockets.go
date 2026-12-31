@@ -40,6 +40,10 @@ func listen(host string, port int) (net.Listener, error) {
 // is testable without a host that lacks IPv6.
 func listenWith(host string, port int, bind func(host string, port int) (net.Listener, error)) (net.Listener, error) {
 	if host != "" {
+		// Refused before any socket is made: a listen host is a literal.
+		if _, err := listenAddr(host); err != nil {
+			return nil, err
+		}
 		return bind(host, port) // a caller's address never falls back
 	}
 	l, err := bind("::", port)
@@ -49,23 +53,26 @@ func listenWith(host string, port int, bind func(host string, port int) (net.Lis
 	return l, err
 }
 
-// bindTCP binds one listening socket. An address literal fixes the family, so
-// `::` on a host without IPv6 fails rather than quietly binding 0.0.0.0, which
-// would be a fallback the caller never asked for. A name is resolved as Go's
-// own "tcp" listen resolves it (its first IPv4 address, if it has one).
-func bindTCP(host string, port int) (net.Listener, error) {
-	var ap netip.AddrPort
-	if a, err := netip.ParseAddr(host); err == nil {
-		ap = netip.AddrPortFrom(a.Unmap(), uint16(port))
-	} else {
-		ta, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
-		if err != nil {
-			return nil, err
-		}
-		ap = ta.AddrPort()
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+// listenAddr reads a listen host per §3.1: a literal IPv4 or IPv6 address,
+// never a name, with no zone and not IPv4-mapped. netip.ParseAddr already
+// refuses brackets, spaces, shorthand IPv4 (127.1) and leading zeros.
+func listenAddr(host string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(host)
+	if err != nil || a.Zone() != "" || a.Is4In6() {
+		return netip.Addr{}, fmt.Errorf("listen host %q is not a literal IP address (protocol.md 3.1: a listen host is never resolved)", host)
 	}
-	return listenTCP(ap)
+	return a, nil
+}
+
+// bindTCP binds one listening socket. The literal fixes the family, so `::` on
+// a host without IPv6 fails rather than quietly binding 0.0.0.0, which would be
+// a fallback the caller never asked for.
+func bindTCP(host string, port int) (net.Listener, error) {
+	a, err := listenAddr(host)
+	if err != nil {
+		return nil, err
+	}
+	return listenTCP(netip.AddrPortFrom(a, uint16(port)))
 }
 
 // tuneConn sets the two per-connection options on an accepted or dialed

@@ -246,6 +246,38 @@ public class SocketParityTest {
     assertEquals(List.of("0:0:0:0:0:0:0:0"), b.calls, "an explicit :: fell back");
   }
 
+  // Listen host (§3.1): a literal IP address, never a name, refused before any
+  // socket is made; the empty string means unset. The same vectors are in every
+  // port's suite, written out rather than shared.
+  private static final List<String> LISTEN_HOSTS_ACCEPTED =
+      List.of("127.0.0.1", "0.0.0.0", "::", "::1", "2001:DB8::1", "1:2:3:4:5:6:1.2.3.4");
+  private static final List<String> LISTEN_HOSTS_REFUSED = List.of(
+      "localhost", "peer.example", "127.1", "01.2.3.4", "1.2.3.256", "1.2.3.4.5",
+      "[::1]", "fe80::1%1", "::ffff:127.0.0.1", " 127.0.0.1", "127.0.0.1 ");
+
+  @Test void listenHostIsALiteralAddress() {
+    for(String h : LISTEN_HOSTS_ACCEPTED) Node.listenAddress(h);
+    for(String h : LISTEN_HOSTS_REFUSED)
+      assertThrows(IllegalArgumentException.class, () -> Node.listenAddress(h), "accepted \"" + h + "\"");
+  }
+
+  @Test void listenHostRefusedBeforeAnySocket() {
+    for(String h : LISTEN_HOSTS_REFUSED) {
+      FakeBinder b = new FakeBinder(null);
+      IllegalArgumentException e =
+          assertThrows(IllegalArgumentException.class, () -> Node.listen(h, 0, b), "accepted \"" + h + "\"");
+      assertTrue(e.getMessage().contains("not a literal IP address"), e.getMessage());
+      assertEquals(List.of(), b.calls, "a bind was attempted for \"" + h + "\"");
+    }
+  }
+
+  @Test void emptyListenHostIsUnset() throws Exception {
+    FakeBinder b = new FakeBinder(null);
+    try(ServerSocket ss = Node.listen("", 0, b)) {
+      assertEquals(List.of("0:0:0:0:0:0:0:0"), b.calls);
+    }
+  }
+
   @Test void lacksIPv6ClassifiesTheErrnosTheSpecNames() {
     assertTrue(Node.lacksIPv6(new Node.NoIPv6Exception("x")));
     // EADDRNOTAVAIL and EAFNOSUPPORT as the JDK surfaces them (strerror text:

@@ -89,6 +89,8 @@ class Config:
     ``listen_host`` is the address the listener binds (protocol.md §3.1). Unset
     (None) means ``::`` dual-stack, falling back to ``0.0.0.0`` only on a host
     with no IPv6; an address set here is bound as given or the start fails.
+    It must be a literal IP address: a name is refused, never resolved. The
+    empty string means unset.
     """
 
     __slots__ = ("label", "mesh", "root_public", "cert", "id_private", "listen_host")
@@ -124,21 +126,32 @@ def _literal(host: str):
         return None
 
 
+def _listen_address(host: str):
+    """A listen host per protocol.md §3.1: a literal IPv4 or IPv6 address, never
+    a name, with no zone and not IPv4-mapped. ``ipaddress`` already refuses
+    brackets, spaces, shorthand IPv4 (127.1) and leading zeros. Raises
+    ValueError for anything else."""
+    try:
+        a = ipaddress.ip_address(host)
+    except ValueError:
+        a = None
+    if a is None or (a.version == 6 and (a.scope_id is not None or a.ipv4_mapped is not None)):
+        raise ValueError(f"listen host {host!r} is not a literal IP address "
+                         "(protocol.md 3.1: a listen host is never resolved)")
+    return a
+
+
 def _bind_listener(host: str, port: int, new_socket=socket.socket) -> socket.socket:
     """One listening socket on ``host``: SO_REUSEADDR before bind, IPV6_V6ONLY
     cleared on any IPv6 socket, LISTEN_BACKLOG requested.
 
-    A literal is bound without a lookup; a name is resolved and its first
-    address bound. ``new_socket`` is a seam for the suite: it lets a test hand
-    in a socket that already has a platform's other defaults (FreeBSD's
-    v6only=1), to prove they are overridden rather than relied on.
+    ``host`` is a literal (``_listen_address``); it is never resolved.
+    ``new_socket`` is a seam for the suite: it lets a test hand in a socket
+    that already has a platform's other defaults (FreeBSD's v6only=1), to prove
+    they are overridden rather than relied on.
     """
-    family = _literal(host)
-    if family is None:
-        family, _, _, _, addr = socket.getaddrinfo(
-            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)[0]
-    else:
-        addr = (host, port)
+    family = socket.AF_INET6 if _listen_address(host).version == 6 else socket.AF_INET
+    addr = (host, port)
     sock = new_socket(family, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -160,7 +173,8 @@ def _listener(listen_host: str | None, port: int, bind=_bind_listener) -> socket
     bind ``0.0.0.0``. A host the caller set never falls back, and no other
     failure (a port in use, say) is mistaken for a missing IPv6.
     """
-    if listen_host is not None:
+    if listen_host:  # the empty string means unset, as in every port
+        _listen_address(listen_host)  # refused before any socket is made
         return bind(listen_host, port)
     try:
         return bind(DEFAULT_LISTEN_HOST, port)

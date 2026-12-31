@@ -37,7 +37,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
-import { Node, _dial, DIAL_DEADLINE_MS, LISTEN_BACKLOG } from '../src/node.js';
+import { Node, _dial, _listenAddress, DIAL_DEADLINE_MS, LISTEN_BACKLOG } from '../src/node.js';
 import { build } from '../src/cert.js';
 import { canonicalize } from '../src/canon.js';
 import { mldsa65Generate } from '../src/crypto.js';
@@ -169,6 +169,51 @@ test('an explicit listenHost that cannot be bound fails start and never falls ba
   // 192.0.2.1 is TEST-NET-1: never a local address, so bind fails EADDRNOTAVAIL --
   // one of the very codes that makes an UNSET host fall back.
   await assertStartFails(t, config(newRoot(), 'beta', { listenHost: '192.0.2.1' }), 'EADDRNOTAVAIL');
+});
+
+// Listen host (§3.1): a literal IP address, never a name, refused before any
+// socket is made; the empty string means unset. The same vectors are in every
+// port's suite, written out rather than shared.
+const LISTEN_HOSTS_ACCEPTED = ['127.0.0.1', '0.0.0.0', '::', '::1', '2001:DB8::1', '1:2:3:4:5:6:1.2.3.4'];
+const LISTEN_HOSTS_REFUSED = [
+  'localhost', 'peer.example', '127.1', '01.2.3.4', '1.2.3.256', '1.2.3.4.5',
+  '[::1]', 'fe80::1%1', '::ffff:127.0.0.1', ' 127.0.0.1', '127.0.0.1 ',
+];
+
+test('a listen host is a literal IP address', () => {
+  for (const h of LISTEN_HOSTS_ACCEPTED) assert.doesNotThrow(() => _listenAddress(h), `listen host ${h} refused`);
+  for (const h of LISTEN_HOSTS_REFUSED) {
+    assert.throws(() => _listenAddress(h), /not a literal IP address/, `listen host ${JSON.stringify(h)} accepted`);
+  }
+});
+
+test('a listen host that is not a literal is refused before any socket', async (t) => {
+  const calls = [];
+  patch(t, net.Server.prototype, 'listen', (real) => function spy(...args) {
+    calls.push(args[0]);
+    return real.apply(this, args);
+  });
+  for (const h of LISTEN_HOSTS_REFUSED) {
+    // A node that starts anyway is killed, so a failure here never leaves a
+    // listener holding the test process open.
+    const started = Node.start(config(newRoot(), 'beta', { listenHost: h }), 0).then((n) => {
+      n.kill();
+      return n;
+    });
+    await assert.rejects(started, /not a literal IP address/, JSON.stringify(h));
+  }
+  assert.deepEqual(calls, [], 'a listen was attempted');
+});
+
+test('an empty listenHost is unset', async (t) => {
+  const calls = [];
+  patch(t, net.Server.prototype, 'listen', (real) => function spy(...args) {
+    calls.push(args[0].host);
+    return real.apply(this, args);
+  });
+  const node = await Node.start(config(newRoot(), 'beta', { listenHost: '' }), 0);
+  t.after(() => node.kill());
+  assert.equal(calls[0], '::');
 });
 
 test('listen asks for :: with v6only off and backlog 65535', async (t) => {

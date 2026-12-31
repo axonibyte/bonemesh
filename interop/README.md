@@ -56,7 +56,7 @@ every driver.
   certificate; `id-pub`/`id-priv` are base64 of the raw ML-DSA-65 node keys;
   `message` is a JSON payload object.
 - `--listen-host H` (optional, on every mode that starts a listener) binds the
-  node's listener to `H` instead of the default dual-stack `::`
+  node's listener to `H`, a literal IP address (never a name), instead of the default dual-stack `::`
   (`spec/protocol.md` §3.1). Tier 15 drives it.
 - `mesh` is a third mode used by the convergence tier: it dials several
   `--peers` (`host:port,host:port`), optionally streams `--message` to
