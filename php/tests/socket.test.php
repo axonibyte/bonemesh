@@ -81,6 +81,7 @@ function sk_errno(string $name): int
         'Linux' => ['EAFNOSUPPORT' => 97, 'EADDRNOTAVAIL' => 99, 'EPROTONOSUPPORT' => 93, 'EADDRINUSE' => 98],
         'BSD' => ['EAFNOSUPPORT' => 47, 'EADDRNOTAVAIL' => 49, 'EPROTONOSUPPORT' => 43, 'EADDRINUSE' => 48],
         'Darwin' => ['EAFNOSUPPORT' => 47, 'EADDRNOTAVAIL' => 49, 'EPROTONOSUPPORT' => 43, 'EADDRINUSE' => 48],
+        'Windows' => ['EAFNOSUPPORT' => 10047, 'EADDRNOTAVAIL' => 10049, 'EPROTONOSUPPORT' => 10043, 'EADDRINUSE' => 10048],
     ];
     if (!isset($t[PHP_OS_FAMILY])) {
         throw new \Exception('no errno table for ' . PHP_OS_FAMILY);
