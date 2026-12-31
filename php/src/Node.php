@@ -141,18 +141,23 @@ final class Node
         return $sock;
     }
 
-    // Whether a failed bind of `::` means the host has no IPv6. Two shapes reach
+    // Whether a failed bind of `::` means the host has no IPv6. Three shapes reach
     // here. A kernel that can make an IPv6 socket but has no usable address fails
     // the bind with EADDRNOTAVAIL (or EAFNOSUPPORT). A kernel that cannot make an
     // IPv6 socket at all never gets that far: PHP's resolver probes
     // socket(AF_INET6) once, and when it fails resolves IPv4 only, so the literal
     // `::` fails to resolve and the error arrives with errno 0 and PHP's own
-    // "getaddrinfo for :: failed" text (main/network.c). A numeric `::` cannot
-    // otherwise fail to resolve, so that text names exactly the missing-IPv6 case.
+    // "getaddrinfo for :: failed" text (main/network.c). And a PHP built without
+    // IPv6 support (HAVE_IPV6 undefined) cannot read a bracketed address at all:
+    // its parser splits "[::]:port" at the first colon (main/streams/xp_socket.c)
+    // and the host it fails to resolve is "[" -- seen on the FreeBSD CI runner.
+    // A numeric `::` cannot otherwise fail to resolve, so those two texts name
+    // exactly the missing-IPv6 case, and any other resolution failure does not.
     private static function lacksIpv6(int $errno, string $errstr): bool
     {
         if ($errno === 0) {
-            return str_contains($errstr, 'getaddrinfo for :: failed');
+            return str_contains($errstr, 'getaddrinfo for :: failed')
+                || str_contains($errstr, 'getaddrinfo for [ failed');
         }
         return in_array($errno, self::NO_IPV6_ERRNO[PHP_OS_FAMILY] ?? [], true);
     }

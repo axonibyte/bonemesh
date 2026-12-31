@@ -88,6 +88,9 @@ function sk_binder(array $answers, array &$calls): callable
 }
 
 const SK_NO_V6_TEXT = 'php_network_getaddresses: getaddrinfo for :: failed: Name does not resolve';
+// The same host seen by a PHP built without IPv6 support, verbatim from the CI
+// runner: its parser cut "[::]:0" at the first colon and resolved "[".
+const SK_NO_V6_PARSER_TEXT = 'php_network_getaddresses: getaddrinfo for [ failed: Name does not resolve';
 
 test('socket: an unset listen host binds :: first, and only that when it works', function () {
     $calls = [];
@@ -96,7 +99,7 @@ test('socket: an unset listen host binds :: first, and only that when it works',
 });
 
 test('socket: an unset listen host falls back to 0.0.0.0 when the host has no IPv6', function () {
-    foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT]] as $why) {
+    foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT], [0, SK_NO_V6_PARSER_TEXT]] as $why) {
         $calls = [];
         sk_static('listen', [null, 0, sk_binder(['::' => $why], $calls)]);
         assertEq(['::', '0.0.0.0'], $calls, "after errno {$why[0]}");
@@ -114,7 +117,7 @@ test('socket: an unset listen host does not fall back on any other bind error', 
 
 test('socket: an explicit listen host never falls back', function () {
     foreach (['::', '127.0.0.1', '::1'] as $host) {
-        foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT]] as $why) {
+        foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT], [0, SK_NO_V6_PARSER_TEXT]] as $why) {
             $calls = [];
             $bind = sk_binder([$host => $why], $calls);
             assertThrows(fn () => sk_static('listen', [$host, 0, $bind]), "$host should fail");
