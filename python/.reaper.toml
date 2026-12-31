@@ -17,14 +17,18 @@ guests = ["ubuntu-26.04"]
 exec = "container"
 
 [build]
-# docker.io/astral/uv:python3.12-bookworm, pinned by manifest-list digest. The
-# NON-slim variant deliberately, matching axb-iconography's reasoning: the slim
-# image carries no git, and Pipelines and some reaper verbs clone inside the
-# container. `uv sync --locked` refuses to update uv.lock, so the tenant tests the
-# dependency set that is committed rather than whatever resolves today.
-image = "docker.io/astral/uv@sha256:85d4cb1afa769a7338e095b927bee941cf5ec92266c7424b3f6c0f2748567248"
+# docker.io/astral/uv:python3.12-trixie, pinned by manifest-list digest. Debian
+# trixie, whose Wine is 10, for the Windows run below; the bookworm image this
+# replaced had Wine 8.0. The NON-slim variant deliberately, matching
+# axb-iconography's reasoning: the slim image carries no git, and Pipelines and
+# some reaper verbs clone inside the container. `uv sync --locked` refuses to
+# update uv.lock, so the tenant tests the dependency set that is committed rather
+# than whatever resolves today.
+image = "docker.io/astral/uv@sha256:9ae436dd0e186dd3cbe3243a80008e692411bf2aac115898d3835f2e8307f5df"
 cmd = "UV_CACHE_DIR=\"$REAPER_CACHE_UV\" uv sync --locked"
-cache = ["uv"]
+# win holds the Windows Python, its packages and the Wine prefix: they are too
+# large for the guest's root disk.
+cache = ["uv", "win"]
 
 [run]
 # No pipe into tee: /bin/sh may be dash (no pipefail, no PIPESTATUS), and the
@@ -34,7 +38,19 @@ cache = ["uv"]
 # The licence gate runs in the same breath as the tests: it is a build-breaking
 # check, not a report, so it must not be possible to have a green tenant with an
 # incompatible dependency tree.
-cmd = "{ UV_CACHE_DIR=\"$REAPER_CACHE_UV\" uv run pytest -q && UV_CACHE_DIR=\"$REAPER_CACHE_UV\" uv run tools/check_licenses.py; } > \"$REAPER_OUT\"/pytest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/pytest.log; exit $s"
+#
+# Then the same suite under Wine 10 (Debian trixie's, 64-bit loader), with the
+# Windows embeddable CPython 3.12.10 (the last 3.12 with Windows binaries),
+# pinned by sha256. Its packages are the win_amd64 wheels of exactly the
+# committed uv.lock, hashes required (uv export, then uv pip install --target
+# for the Windows platform): the same cryptography, with the OpenSSL its Windows
+# wheel bundles, and the same pytest. The embeddable build's ._pth file is
+# removed so PYTHONPATH reaches it. This container does not keep what [build]
+# installed, so Wine is installed here. Wine runs Winsock over Linux sockets: it
+# proves CPython's Windows socket paths and Windows' IPV6_V6ONLY-on default, but
+# not a real Windows kernel's quirks. Both suites always run; the step fails if
+# either does.
+cmd = "export UV_CACHE_DIR=\"$REAPER_CACHE_UV\"; { uv run pytest -q && uv run tools/check_licenses.py; } > \"$REAPER_OUT\"/pytest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/pytest.log; C=\"$REAPER_CACHE_WIN\"; Z=\"$C/python-3.12.10-embed-amd64.zip\"; SUM=4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3; W=/usr/lib/wine/wine64; w=1; { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 unzip curl >/dev/null && $W --version && { echo \"$SUM  $Z\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$Z\" https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip; } && echo \"$SUM  $Z\" | sha256sum -c && rm -rf \"$C/py\" \"$C/pydeps\" && mkdir \"$C/py\" && unzip -q \"$Z\" -d \"$C/py\" && rm \"$C/py/python312._pth\" && uv export --frozen --all-groups --no-emit-project --no-header --format requirements-txt -o \"$C/requirements.txt\" && uv pip install --target \"$C/pydeps\" --python-platform x86_64-pc-windows-msvc --python-version 3.12 --require-hashes --no-deps --only-binary :all: -r \"$C/requirements.txt\" && export WINEPREFIX=\"$C/wineprefix\" PYTHONPATH=\"Z:$C/pydeps\" WINEDEBUG=-all && rm -rf \"$WINEPREFIX\" && { $W wineboot --init >/dev/null 2>&1; true; } && $W \"$C/py/python.exe\" -c 'import sys, platform, cryptography; print(sys.platform, platform.python_version(), \"cryptography\", cryptography.__version__)' && $W \"$C/py/python.exe\" -B -m pytest -q -p no:cacheprovider; } > \"$REAPER_OUT\"/winetest.log 2>&1 && w=0; cat \"$REAPER_OUT\"/winetest.log; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [sync]
 # .venv is host-built and architecture-specific -- a FreeBSD venv with a compiled
