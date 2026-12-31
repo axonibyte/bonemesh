@@ -1763,6 +1763,96 @@ mod transport_fault_tests {
         );
         assert!(wait_gone(&inner), "the node kept a session after an oversize frame");
     }
+
+    // The bye goes out on the link that faulted, not on whatever link is current
+    // for that peer. A reconnect can make a different link current between the
+    // fault and the announcement; sealing this link's fault with that link's keys
+    // would write a frame the peer cannot open, on a session that is fine.
+    //
+    // This is a white-box property about which socket is written, so it is
+    // staged directly: link 2 is made current WITHOUT going through register,
+    // which would destroy the displaced link and with it the state under test.
+    // The fault is then driven for real, by a seq gap on link 1, so it is the read
+    // loop that chooses where the bye goes. (Go's test calls protocolError
+    // directly; going through the read loop also covers its call sites, where a
+    // lookup by label could equally be restored.)
+    #[test]
+    fn protocol_error_announces_on_the_faulting_link_not_the_current_one() {
+        let inner = bare_inner();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (c1, s1) = pair(&listener);
+        let (c2, s2) = pair(&listener);
+        let r1 = BufReader::new(c1.try_clone().unwrap());
+        register(&inner, "peer", c1, r1, mirror(), true, "");
+
+        let now = now_millis();
+        let current = Arc::new(Mutex::new(Link {
+            out: Outbox::new(c2),
+            transport: Transport::new(&crate::handshake::Session {
+                send_key: vec![0x11; 32],
+                receive_key: vec![0x22; 32],
+                peer_cert: json!({"label": "peer"}),
+                h: [0u8; 32],
+            }),
+            initiator: true,
+            th: String::new(),
+            established_at: now,
+            last_inbound: now,
+            last_data: now,
+            rekey_hs: None,
+            rekey_pending: None,
+            rekey_started_at: 0,
+            rekey_epoch: 0,
+        }));
+        // A reconnect won; the faulting link is now stale.
+        inner.links.lock().unwrap().insert("peer".into(), current.clone());
+
+        // Which link a frame reached, in arrival order. The faulting link's far
+        // end opens what it reads, so it can say what arrived; the current
+        // link's far end reports any line at all.
+        let (tx, got) = std::sync::mpsc::channel::<(&str, Option<Value>)>();
+        let mut peer = mirror();
+        peer.seal(&json!({"type":"probe","token":1})); // burns seq 0, never written
+        let gap = peer.seal(&message::data(
+            "m-gap", "peer", "self", message::DEFAULT_TTL, json!({"x":1}),
+        ));
+        let mut writer = s1.try_clone().unwrap();
+        let faulting_tx = tx.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(s1);
+            // Only a frame that opens is reported: the link closing after the
+            // bye (or instead of it) is not an arrival.
+            if let Some(v) = read_inner(&mut r, &mut peer) {
+                let _ = faulting_tx.send(("faulting", Some(v)));
+            }
+        });
+        thread::spawn(move || {
+            let mut r = BufReader::new(s2);
+            let mut line = String::new();
+            if matches!(r.read_line(&mut line), Ok(n) if n > 0) {
+                let _ = tx.send(("current", None));
+            }
+        });
+
+        writer.write_all(&frame::encode(&gap)).unwrap();
+        writer.flush().unwrap();
+
+        let (which, msg) = got
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the bye was written to neither link");
+        assert_eq!(which, "faulting", "the bye was written to the {which} link");
+        let msg = msg.expect("the faulting link carried nothing that opens");
+        assert_eq!(msg["type"], "bye", "expected a bye, got {msg}");
+        assert_eq!(msg["reason"], "protocol-error", "wrong close reason: {msg}");
+
+        // And nothing reached the healthy link: assert the absence with time
+        // allowed to pass, after the precondition above has already been
+        // established.
+        if let Ok((which, _)) = got.recv_timeout(std::time::Duration::from_millis(300)) {
+            panic!("a second frame reached the {which} link");
+        }
+        current.lock().unwrap().out.destroy();
+    }
 }
 
 #[cfg(test)]

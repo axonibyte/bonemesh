@@ -17,7 +17,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import net from 'node:net';
+import { once } from 'node:events';
 import { Node } from '../src/node.js';
+import { Transport } from '../src/transport.js';
 import { build } from '../src/cert.js';
 import { canonicalize } from '../src/canon.js';
 import { mldsa65Generate } from '../src/crypto.js';
@@ -111,4 +114,67 @@ test('an unrecognized inner type does not close the session', async (t) => {
   await waitFor(() => got.length > 0).catch(() => {
     throw new Error('the link survived the unknown type but could no longer carry data');
   });
+});
+
+// The bye goes out on the link that faulted, not on whatever link is current for
+// that peer. A reconnect can make a different link current between the fault and
+// the announcement; sealing this link's fault with that link's keys would write a
+// frame the peer cannot open, on a session that is fine.
+//
+// This is a white-box property about which socket is written, so it is staged
+// directly: a second link for alpha is made current at beta WITHOUT going through
+// register, which would destroy the displaced link and with it the state under
+// test. The fault is then driven for real, by a seq gap on the original link.
+test('the bye goes out on the faulting link, not the current one', async (t) => {
+  const { alpha, beta, link, seen } = await pair(t);
+  // Neither heartbeat runs: beta's probes and route advertisements, and its echo
+  // of alpha's probes, are written to whichever link is current, so they would
+  // reach the stand-in for reasons that have nothing to do with the fault. The
+  // pause lets a probe already in flight be answered before the swap.
+  clearInterval(alpha.hb);
+  clearInterval(beta.hb);
+  await new Promise((r) => setTimeout(r, 250));
+
+  const server = net.createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const accepted = once(server, 'connection');
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  await once(socket, 'connect');
+  const [far] = await accepted;
+  t.after(() => { far.destroy(); socket.destroy(); server.close(); });
+
+  const faulting = beta.links.get('alpha');
+  const current = {
+    ...faulting,
+    socket,
+    ch: null,
+    transport: new Transport({ sendKey: Buffer.alloc(32, 0x11), receiveKey: Buffer.alloc(32, 0x22) }),
+  };
+  beta.links.set('alpha', current); // a reconnect won; the faulting link is now stale
+
+  // Which link the bye reached, in arrival order: the faulting one is read by
+  // alpha, which opens it; the current one by its far end, which records any byte.
+  const got = [];
+  far.on('data', () => got.push('current'));
+  const open = link.transport.open;
+  link.transport.open = (carrier) => {
+    const inner = open(carrier);
+    if (inner.type === 'bye') got.push('faulting');
+    return inner;
+  };
+
+  link.transport.sendSeq += 1n; // skip one seq, so the next frame is a gap
+  alpha.send('beta', { x: 1 });
+
+  await waitFor(() => got.length > 0).catch(() => {
+    throw new Error('the bye was written to neither link');
+  });
+  assert.equal(got[0], 'faulting', `the bye was written to the ${got[0]} link`);
+  assert.equal(byes(seen)[0].reason, 'protocol-error');
+
+  // And nothing reached the healthy link: assert the absence with time allowed
+  // to pass, after the precondition above has already been established.
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(got, ['faulting'], `a second frame reached a link: ${JSON.stringify(got)}`);
 });
