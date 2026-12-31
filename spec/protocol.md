@@ -116,6 +116,30 @@ the handshake are in `security.md`; everything else is here.
   paid once per session, not once per message.
 - Sessions rekey and time out per `security.md` §6.
 
+### 3.1 Sockets: every implementation behaves the same
+
+A peer must not be able to tell which language a node is written in from how
+its sockets behave. Each runtime's defaults differ (Erlang's `gen_tcp` does not
+reuse addresses, Go turns on keepalive and `TCP_NODELAY`, Rust and Python bind
+IPv4 only, Node and Java dual-stack, each picks its own listen backlog), so
+**every implementation sets each of these explicitly** rather than inheriting
+its runtime's choice. These are local behavior, not the wire contract, but they
+are observable from outside and therefore fixed.
+
+| Behavior | Required |
+|---|---|
+| Listen address | Configurable through the node's own API (`listen_host`, spelled in each language's convention). **Default `::` with `IPV6_V6ONLY` off**, so one socket accepts IPv6 and IPv4 (as v4-mapped) peers. `IPV6_V6ONLY` is cleared explicitly: FreeBSD defaults it on. |
+| No IPv6 on the host | Only when `listen_host` is **unset** and binding `::` fails because the host has no IPv6 (`EAFNOSUPPORT` or `EADDRNOTAVAIL`), the node binds `0.0.0.0` instead. An address the caller set is bound as given or the start fails; it never falls back. |
+| `SO_REUSEADDR` | **On**, on the listening socket, set before bind. A node restarted on its port binds through `TIME_WAIT`. |
+| Listen backlog | **65535** requested. The kernel caps it at its own maximum (`somaxconn`, `kern.ipc.soacceptqueue`), so every implementation ends with the same queue the host allows, which is also what Go's listener asks for. |
+| `TCP_NODELAY` | **On**, on every accepted and every dialed socket. Frames are whole lines written at once; Nagle only delays them. |
+| `SO_KEEPALIVE` | **Off**, on every accepted and every dialed socket. Liveness is the protocol's own probe (§7); a kernel keepalive would be a second, runtime-dependent detector. |
+| Dial | Resolve the host, try each address in the resolver's order, one at a time, never racing two (no Happy Eyeballs). One **5 s** deadline covers the whole dial, and each attempt may use all that remains of it: the deadline is not divided between addresses (Go's resolver dial does divide it, so Go dials one address at a time itself). |
+
+A node never uses a peer's observed address (`port` in v2 did; v3 does not), so
+how a runtime spells a v4-mapped peer (`::ffff:a.b.c.d` or `a.b.c.d`) never
+reaches behavior.
+
 ## 4. Transport messages
 
 Every post-handshake frame has the same outer envelope: a sequence-numbered
