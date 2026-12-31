@@ -11,7 +11,7 @@
 // seal/open runs to completion on the event loop.
 import net from 'node:net';
 import fs from 'node:fs';
-import { once } from 'node:events';
+import dns from 'node:dns';
 import { Handshake } from './handshake.js';
 import { Transport } from './transport.js';
 import { classify, encode, HANDSHAKE_CAP, TRANSPORT_CAP } from './frame.js';
@@ -124,8 +124,127 @@ function closeAfterFlush(socket) {
 // The retry queue's bound per destination, in segments (protocol.md §0, §7).
 const RETRY_QUEUE_MAX = 64;
 
+// ---- Sockets (protocol.md §3.1) -------------------------------------------
+//
+// Every implementation sets these explicitly rather than inheriting its runtime's
+// choice, so a peer cannot tell the language from the sockets. Node's own
+// defaults differ in three places: a dial with no deadline, autoSelectFamily
+// (Happy Eyeballs, racing address families) on since Node 20, and a listen
+// backlog of 511. Node also leaves NODELAY off, where §3.1 wants it on; its
+// KEEPALIVE default (off) is already right, and is set anyway rather than
+// inherited.
+//
+// SO_REUSEADDR and IPV6_V6ONLY are not reachable from JS; libuv sets both on bind
+// (src/unix/tcp.c uv__tcp_bind, libuv 1.52): SO_REUSEADDR on, unconditionally,
+// before bind, and IPV6_V6ONLY to exactly the ipv6Only flag on every AF_INET6
+// socket -- so ipv6Only:false really clears it on FreeBSD, where it defaults on.
+
+export const LISTEN_BACKLOG = 65535;
+export const DIAL_DEADLINE_MS = 5000;
+
+// The errors binding `::` raises on a host with no IPv6. EAFNOSUPPORT (Linux
+// without the ipv6 stack) and EADDRNOTAVAIL are §3.1's; EPROTONOSUPPORT is what
+// socket(AF_INET6) returns in a FreeBSD jail without ip6, measured on the host
+// this was written on. It is the same cause the spec names, spelled by another
+// kernel.
+const NO_IPV6 = new Set(['EAFNOSUPPORT', 'EADDRNOTAVAIL', 'EPROTONOSUPPORT']);
+
+function tuneSocket(socket) {
+  socket.setNoDelay(true);
+  socket.setKeepAlive(false);
+}
+
+function bindOnce(host, port, onConnection) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer(onConnection);
+    server.once('error', reject);
+    server.listen({ port, host, backlog: LISTEN_BACKLOG, ipv6Only: false }, () => {
+      server.off('error', reject);
+      server.on('error', () => {});
+      resolve(server);
+    });
+  });
+}
+
+// Binds the listener: an explicit host as given or not at all; an unset one as
+// dual-stack `::`, falling back to 0.0.0.0 only when the host has no IPv6.
+async function listenOn(listenHost, port, onConnection) {
+  if (listenHost != null && listenHost !== '') return bindOnce(listenHost, port, onConnection);
+  try {
+    return await bindOnce('::', port, onConnection);
+  } catch (e) {
+    if (!NO_IPV6.has(e.code)) throw e;
+    return bindOnce('0.0.0.0', port, onConnection);
+  }
+}
+
+function lookupAll(host) {
+  // A literal is its own only address and never goes to the resolver (D29).
+  const family = net.isIP(host);
+  if (family) return Promise.resolve([{ address: host, family }]);
+  return new Promise((resolve, reject) => {
+    // order 'verbatim': the resolver's order, whatever the process-wide default.
+    dns.lookup(host, { all: true, order: 'verbatim' }, (err, addrs) => (err ? reject(err) : resolve(addrs)));
+  });
+}
+
+function timeoutError(host, port) {
+  return Object.assign(new Error(`connect ETIMEDOUT ${host}:${port} (${DIAL_DEADLINE_MS} ms dial deadline)`),
+    { code: 'ETIMEDOUT' });
+}
+
+// One connect attempt, given ms to succeed. autoSelectFamily:false so Node does
+// not race families inside the attempt either.
+function attempt(address, port, ms) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: address, port, autoSelectFamily: false });
+    const done = (err) => {
+      clearTimeout(timer);
+      socket.removeListener('connect', onConnect);
+      socket.removeListener('error', done);
+      if (err) { socket.destroy(); reject(err); } else resolve(socket);
+    };
+    const onConnect = () => done(null);
+    const timer = setTimeout(() => done(timeoutError(address, port)), ms);
+    socket.once('connect', onConnect);
+    socket.once('error', done);
+  });
+}
+
+// Dials host:port per §3.1: every resolved address in resolver order, one at a
+// time, under one deadline for the whole dial (resolution included), each attempt
+// allowed all that remains of it. Resolves the connected socket. Internal, by the
+// leading underscore: exported only as a test seam.
+export async function _dial(host, port) {
+  const deadline = Date.now() + DIAL_DEADLINE_MS;
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(timeoutError(host, port)), DIAL_DEADLINE_MS);
+  });
+  let addrs;
+  try {
+    addrs = await Promise.race([lookupAll(host), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+  let last = timeoutError(host, port);
+  for (const { address } of addrs) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) { last = timeoutError(host, port); break; }
+    try {
+      return await attempt(address, port, remaining);
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw last;
+}
+
 export class Node {
-  // config = { label, mesh, rootPublic, cert, idPrivate }
+  // config = { label, mesh, rootPublic, cert, idPrivate, listenHost? }
+  // listenHost: the address to listen on (protocol.md §3.1). Unset is dual-stack
+  // `::`, or 0.0.0.0 on a host with no IPv6; a set one is bound as given or start
+  // fails.
   constructor(config) {
     this.cfg = config;
     this.tun = loadTunables();
@@ -143,10 +262,7 @@ export class Node {
 
   static async start(config, port) {
     const node = new Node(config);
-    node.server = net.createServer((socket) => node.#respond(socket));
-    node.server.on('error', () => {});
-    node.server.listen(port);
-    await once(node.server, 'listening');
+    node.server = await listenOn(config.listenHost, port, (socket) => node.#respond(socket));
     // 1 s heartbeat: maintain each link (probe + route advertisement) or tear
     // it down if it is probe-timeout dead (F3) or idle (F4).
     node.hb = setInterval(() => {
@@ -343,8 +459,8 @@ export class Node {
   onAck(cb) { this.ackListeners.push(cb); }
 
   async connect(host, port) {
-    const socket = net.connect({ host, port });
-    await once(socket, 'connect');
+    const socket = await _dial(host, port);
+    tuneSocket(socket);
     const ch = new FrameChannel(socket);
     ch.setCap(HANDSHAKE_CAP);
     const hs = Handshake.initiator(this.cfg.mesh, this.cfg.rootPublic, now(), this.cfg.cert, this.cfg.idPrivate);
@@ -430,6 +546,7 @@ export class Node {
   }
 
   async #respond(socket) {
+    tuneSocket(socket);
     const ch = new FrameChannel(socket);
     ch.setCap(HANDSHAKE_CAP);
     const hs = Handshake.responder(this.cfg.mesh, this.cfg.rootPublic, now(), this.cfg.cert, this.cfg.idPrivate);

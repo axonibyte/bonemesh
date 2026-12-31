@@ -47,7 +47,9 @@ function config() {
   const rootPublic = Buffer.from(read(f['root-pub']).trim(), 'base64');
   const idPrivate = Buffer.from(read(f['id-priv']).trim(), 'base64');
   const cert = JSON.parse(read(f['cert']));
-  return { label: cert.label, mesh: f.mesh, rootPublic, cert, idPrivate };
+  // --listen-host (optional, on every mode that starts a listener: listen, connect,
+  // mesh) is the node's listenHost (protocol.md §3.1); unset is dual-stack `::`.
+  return { label: cert.label, mesh: f.mesh, rootPublic, cert, idPrivate, listenHost: f['listen-host'] };
 }
 
 async function listen() {
