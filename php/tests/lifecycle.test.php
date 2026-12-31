@@ -61,8 +61,8 @@ function lc_inject_conn(object $node, ReflectionClass $ref, int $id, $sock, stri
 
 test('reconnect displaces and closes the old conn', function () {
     [$node, $ref] = lc_node();
-    [$a1] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-    [$b1] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$a1] = test_socket_pair();
+    [$b1] = test_socket_pair();
 
     lc_register($node, $ref, 101, $a1, 'peer', true);
     lc_register($node, $ref, 202, $b1, 'peer', true); // reconnect: displaces 101
@@ -77,8 +77,8 @@ test('reconnect displaces and closes the old conn', function () {
 
 test('a stale conn death does not withdraw the live link routes', function () {
     [$node, $ref] = lc_node();
-    [$live] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-    [$stale] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$live] = test_socket_pair();
+    [$stale] = test_socket_pair();
 
     // 202 is the live registered link for peer; 101 is a stale conn for the
     // same peer that still exists but is no longer the current link.
@@ -101,7 +101,7 @@ test('a stale conn death does not withdraw the live link routes', function () {
 
 test('registerLink stamps initiator and the liveness clocks', function () {
     [$node, $ref] = lc_node();
-    [$s] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$s] = test_socket_pair();
     $before = (int) (microtime(true) * 1000);
     lc_register($node, $ref, 303, $s, 'peer', true);
     $conns = lc_prop($node, $ref, 'conns');

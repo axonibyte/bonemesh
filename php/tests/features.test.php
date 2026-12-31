@@ -19,8 +19,8 @@ test('F1: tiebreak keeps the lower-label-initiated session, order-independent', 
     foreach ([['zzz', true], ['aaa', false]] as [$peer, $wantInitiator]) {
         foreach ([true, false] as $firstInitiator) {
             [$node, $ref] = feat_node('self');
-            [$a] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-            [$b] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+            [$a] = test_socket_pair();
+            [$b] = test_socket_pair();
             feat_register($node, $ref, 1, $a, $peer, $firstInitiator);
             feat_register($node, $ref, 2, $b, $peer, !$firstInitiator);
             $links = feat_prop($node, $ref, 'links');
@@ -41,7 +41,7 @@ test('F1: tiebreak keeps the lower-label-initiated session, order-independent', 
 test('F3: a probe-timed-out link is swept away; a fresh one is kept', function () {
     [$node, $ref] = feat_node('self');
     feat_set_tun($node, $ref, ['probeTimeoutMs' => 100, 'idleMs' => 0]);
-    [$s] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$s] = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $s, 'peer', str_repeat("\x02", 32));
 
     feat_invoke($node, $ref, 'sweepConn', [1]); // fresh: kept
@@ -62,7 +62,7 @@ test('F4: idle teardown fires only when enabled', function () {
     // Enabled: an idle link is torn down.
     [$node, $ref] = feat_node('self');
     feat_set_tun($node, $ref, ['probeTimeoutMs' => 1000000, 'idleMs' => 100]);
-    [$s] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$s] = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $s, 'peer', str_repeat("\x02", 32));
     $conns = $ref->getProperty('conns');
     $conns->setAccessible(true);
@@ -75,7 +75,7 @@ test('F4: idle teardown fires only when enabled', function () {
     // Disabled (idleMs=0): the same idle link stays up.
     [$node2, $ref2] = feat_node('self');
     feat_set_tun($node2, $ref2, ['probeTimeoutMs' => 1000000, 'idleMs' => 0]);
-    [$s2] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$s2] = test_socket_pair();
     feat_inject_keyed($node2, $ref2, 1, $s2, 'peer', str_repeat("\x02", 32));
     $conns2 = $ref2->getProperty('conns');
     $conns2->setAccessible(true);
@@ -92,7 +92,7 @@ test('F6/D4: a TTL-exhausted relay NAKs, naming itself as the failing hop', func
     // exhausts it and must return a NAK to alpha naming "relay" (not "gamma").
     [$node, $ref] = feat_node('relay');
     $sendKey = str_repeat("\x07", 32);
-    $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    $pair = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $pair[0], 'alpha', $sendKey); // route to origin
 
     feat_invoke($node, $ref, 'handleData', [[
@@ -112,7 +112,7 @@ test('F6/D4: a TTL-exhausted relay NAKs, naming itself as the failing hop', func
 test('F6: a delivered message is acknowledged back toward the origin', function () {
     [$node, $ref] = feat_node('beta');
     $sendKey = str_repeat("\x07", 32);
-    $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    $pair = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $pair[0], 'alpha', $sendKey);
 
     $mid = '0123456789abcdef0123456789abcdef';

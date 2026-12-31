@@ -26,7 +26,7 @@ function tf_setup(): array
 {
     $node = new Node(['label' => 'self', 'mesh' => 'm', 'rootPublic' => '', 'cert' => [], 'idPrivate' => '']);
     $ref = new ReflectionClass($node);
-    [$nodeSide, $peerSide] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$nodeSide, $peerSide] = test_socket_pair();
     stream_set_blocking($peerSide, false);
 
     $keys = ['sendKey' => str_repeat("\0", 32), 'receiveKey' => str_repeat("\0", 32)];
@@ -110,18 +110,26 @@ test('a malformed frame in the established phase tears the session down', functi
 test('an unterminated oversize frame is refused and named (D21)', function () {
     [$node, $ref, $id, $nodeSide, $peerSide, $peer] = tf_setup();
     // No newline: a peer that never terminates its frame must not be able to make
-    // this node buffer unboundedly. The write is interleaved with reads because a
-    // socketpair will not accept the whole flood at once and one fread() returns
-    // at most 65536 bytes — exactly the cap, so a single pass cannot exceed it.
-    // The socketpair will not hold more than the cap at once, and fread() yields
-    // one 8 KB stream chunk per call whatever length it is asked for — so the
-    // write is resumed between passes of the event loop rather than done up front.
+    // this node buffer unboundedly. The flood goes in 4 KB pieces, and the node
+    // reads each piece whole before the next is written: a socketpair will not
+    // accept the whole flood at once, and fread() yields one 8 KB stream chunk
+    // per call whatever length it is asked for. Reading everything also means the
+    // node closes with nothing unread, which matters over loopback TCP (the pair
+    // PHP makes on Windows): a socket closed with unread input resets the
+    // connection, and the peer would lose the bye.
     $flood = str_repeat('x', Frame::TRANSPORT_CAP + 4096);
-    for ($i = 0; $i < 64 && tf_conn_present($node, $ref, $id); $i++) {
-        if ($flood !== '' && ($wrote = fwrite($peerSide, $flood)) > 0) {
-            $flood = substr($flood, $wrote);
+    $bufLen = fn () => strlen($ref->getProperty('conns')->getValue($node)[$id]['buf'] ?? '');
+    for ($i = 0; $i < 64 && $flood !== '' && tf_conn_present($node, $ref, $id); $i++) {
+        $piece = substr($flood, 0, 4096);
+        $flood = substr($flood, strlen($piece));
+        $want = $bufLen() + strlen($piece);
+        for ($left = $piece; $left !== ''; ) {
+            $wrote = fwrite($peerSide, $left);
+            $left = substr($left, (int) $wrote);
         }
-        tf_readable($node, $ref, $nodeSide);
+        for ($j = 0; $j < 64 && tf_conn_present($node, $ref, $id) && $bufLen() < $want; $j++) {
+            tf_readable($node, $ref, $nodeSide);
+        }
     }
 
     $bye = tf_bye($peerSide, $peer);

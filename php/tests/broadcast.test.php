@@ -12,8 +12,8 @@ test('broadcast reaches every live peer and never the sender', function () {
     [$node, $ref] = feat_node('self');
     $key = str_repeat("\x01", 32);
 
-    [$aNode, $aPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-    [$bNode, $bPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$aNode, $aPeer] = test_socket_pair();
+    [$bNode, $bPeer] = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $aNode, 'alpha', $key);
     feat_inject_keyed($node, $ref, 2, $bNode, 'beta', $key);
 
@@ -38,8 +38,8 @@ test('broadcast gives each destination its own message id', function () {
     // have the first relay suppress every other copy, and an ack names only a mid.
     [$node, $ref] = feat_node('self');
     $key = str_repeat("\x01", 32);
-    [$aNode, $aPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-    [$bNode, $bPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$aNode, $aPeer] = test_socket_pair();
+    [$bNode, $bPeer] = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $aNode, 'alpha', $key);
     feat_inject_keyed($node, $ref, 2, $bNode, 'beta', $key);
 
@@ -65,7 +65,7 @@ test('broadcast with no peers reaches nobody', function () {
 test('kill says goodbye with reason shutdown before closing', function () {
     [$node, $ref] = feat_node('self');
     $key = str_repeat("\x01", 32);
-    [$aNode, $aPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$aNode, $aPeer] = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $aNode, 'alpha', $key);
 
     $node->kill();

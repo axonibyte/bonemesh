@@ -23,7 +23,7 @@ function sl_setup(): array
 {
     $node = new Node(['label' => 'self', 'mesh' => 'm', 'rootPublic' => '', 'cert' => [], 'idPrivate' => '']);
     $ref = new ReflectionClass($node);
-    [$nodeSide, $peerSide] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$nodeSide, $peerSide] = test_socket_pair();
     stream_set_blocking($nodeSide, false);
     stream_set_blocking($peerSide, false);
     $keys = ['sendKey' => str_repeat("\0", 32), 'receiveKey' => str_repeat("\0", 32)];
@@ -41,17 +41,32 @@ function sl_setup(): array
     return [$node, $ref, $id, $peerSide, new Transport($keys), new Transport($keys)];
 }
 
-// Sends $n padded probes through the real sendToLink; returns [all true?, seconds].
-function sl_flood(object $node, ReflectionClass $ref, int $n): array
+// Sends padded probes through the real sendToLink: at least $min, and until the
+// socket has backed up and frames sit in the node's own queue, then $extra more.
+// A Unix socketpair backs up within the first 50; loopback TCP (the pair PHP
+// makes on Windows) can absorb megabytes first, so a fixed count would leave
+// nothing queued there and the tests below would prove nothing.
+// Returns [all true?, the longest single send in seconds, frames sent].
+function sl_flood(object $node, ReflectionClass $ref, int $id, int $min = 50, int $extra = 10): array
 {
     $send = $ref->getMethod('sendToLink');
     $pad = str_repeat('y', 20000);
     $ok = true;
-    $t = microtime(true);
-    for ($i = 0; $i < $n; $i++) {
-        $ok = $send->invoke($node, 'peer', ['type' => 'probe', 'token' => $i, 'pad' => $pad]) && $ok;
+    $longest = 0.0;
+    $more = null;
+    for ($n = 0; $n < 5000; ) {
+        $t = microtime(true);
+        $ok = $send->invoke($node, 'peer', ['type' => 'probe', 'token' => $n, 'pad' => $pad]) && $ok;
+        $longest = max($longest, microtime(true) - $t);
+        $n++;
+        if ($more === null && sl_queued($node, $ref, $id) > 0) {
+            $more = $extra;
+        }
+        if ($n >= $min && $more !== null && $more-- <= 0) {
+            break;
+        }
     }
-    return [$ok, microtime(true) - $t];
+    return [$ok, $longest, $n];
 }
 
 function sl_queued(object $node, ReflectionClass $ref, int $id): int
@@ -86,12 +101,13 @@ test('a send never waits for a peer that is not reading, and the node keeps read
     $delivered = [];
     $node->onMessage(function ($p) use (&$delivered) { $delivered[] = $p; });
 
-    // 50 x 20 KB is far more than a socketpair holds, so the old writeAll waited
-    // its 5 s on the first frame that did not fit -- and returned false with that
-    // frame half written.
-    [$ok, $took] = sl_flood($node, $ref, 50);
+    // The flood backs the socket up, so the old writeAll waited its 5 s on the
+    // first frame that did not fit -- and returned false with that frame half
+    // written. Each send is timed on its own, as the flood's length depends on the
+    // transport's buffering.
+    [$ok, $longest, $sent] = sl_flood($node, $ref, $id);
     assertTrue($ok, 'a send to a live but slow peer was refused');
-    assertTrue($took < 1.0, sprintf('sending blocked for %.1f s on a peer that was not reading', $took));
+    assertTrue($longest < 1.0, sprintf('a send blocked for %.1f s on a peer that was not reading', $longest));
     assertTrue(sl_queued($node, $ref, $id) > 0, 'nothing was left queued; the test proves nothing');
 
     // While its own sends are still queued, the node must go on reading.
@@ -104,17 +120,17 @@ test('a send never waits for a peer that is not reading, and the node keeps read
     $buf = '';
     $got = [];
     $until = microtime(true) + 10;
-    while (count(array_filter($got, fn ($m) => isset($m['pad']))) < 50 && microtime(true) < $until) {
+    while (count(array_filter($got, fn ($m) => isset($m['pad']))) < $sent && microtime(true) < $until) {
         sl_drain($peerSide, $open, $buf, $got);
         $node->serve(0.05);
     }
     $tokens = array_values(array_map(fn ($m) => $m['token'], array_filter($got, fn ($m) => isset($m['pad']))));
-    assertEq(range(0, 49), $tokens, 'queued frames lost, torn or reordered');
+    assertEq(range(0, $sent - 1), $tokens, 'queued frames lost, torn or reordered');
 });
 
 test('a close delivers what is queued first, then closes', function () {
     [$node, $ref, $id, $peerSide, $open] = sl_setup();
-    sl_flood($node, $ref, 50);
+    [, , $sent] = sl_flood($node, $ref, $id);
     $ref->getMethod('sendToLink')->invoke($node, 'peer', Message::bye('idle'));
     assertTrue(sl_queued($node, $ref, $id) > 0, 'nothing was still queued at close; the test proves nothing');
     $ref->getMethod('closeConn')->invoke($node, $id);
@@ -133,7 +149,7 @@ test('a close delivers what is queued first, then closes', function () {
     }
     assertTrue(feof($peerSide), 'the socket was not closed after the flush');
     $tokens = array_values(array_map(fn ($m) => $m['token'], array_filter($got, fn ($m) => isset($m['pad']))));
-    assertEq(range(0, 49), $tokens, 'queued frames lost or reordered');
+    assertEq(range(0, $sent - 1), $tokens, 'queued frames lost or reordered');
     $last = end($got);
     assertEq(['bye', 'idle'], [$last['type'] ?? null, $last['reason'] ?? null], 'the bye was not delivered last');
 });
@@ -142,7 +158,7 @@ test('a close gives up on a peer that never reads', function () {
     // The peer end is held but never read (dropping it would close it, and the
     // flush would then end at once for the wrong reason).
     [$node, $ref, $id, $peerSide] = sl_setup();
-    sl_flood($node, $ref, 50);
+    sl_flood($node, $ref, $id);
     assertTrue(sl_queued($node, $ref, $id) > 0, 'nothing was queued at close; the test proves nothing');
     $start = microtime(true);
     $ref->getMethod('closeConn')->invoke($node, $id);
@@ -163,9 +179,20 @@ test('kill delivers what is queued, the shutdown bye last', function () {
     $dir = sys_get_temp_dir() . '/bm-sl-' . getmypid() . '-' . bin2hex(random_bytes(4));
     mkdir($dir);
     $path = "$dir/s";
-    $server = stream_socket_server("unix://$path");
+    // PHP on Windows has no unix:// transport, so there the child connects over
+    // loopback TCP instead.
+    if (PHP_OS_FAMILY === 'Windows') {
+        $server = stream_socket_server('tcp://127.0.0.1:0');
+        $addr = 'tcp://' . stream_socket_get_name($server, false);
+    } else {
+        $server = stream_socket_server("unix://$path");
+        $addr = "unix://$path";
+    }
     $child = proc_open(
-        [PHP_BINARY, '-r', '$s = stream_socket_client("unix://' . $path . '"); $f = fopen("' . "$dir/out" . '", "w"); usleep(300000); stream_copy_to_stream($s, $f);'],
+        // The address and path are embedded with var_export: a Windows temp path
+        // in a double-quoted literal would read the \r of C:\users\root as a
+        // carriage return.
+        [PHP_BINARY, '-r', '$s = stream_socket_client(' . var_export($addr, true) . '); $f = fopen(' . var_export("$dir/out", true) . ', "w"); usleep(300000); stream_copy_to_stream($s, $f);'],
         [], $pipes
     );
     $sock = stream_socket_accept($server, 5);
@@ -182,7 +209,7 @@ test('kill delivers what is queued, the shutdown bye last', function () {
     $ref->getProperty('conns')->setValue($node, $c);
     $ref->getMethod('registerLink')->invoke($node, $id, 'peer', true);
 
-    sl_flood($node, $ref, 50); // the child sleeps first, so this backs up
+    [, , $sent] = sl_flood($node, $ref, $id); // the child sleeps first, so this backs up
     assertTrue(sl_queued($node, $ref, $id) > 0, 'nothing was queued at kill; the test proves nothing');
     $node->kill();
     $deadline = microtime(true) + 10;
@@ -202,7 +229,7 @@ test('kill delivers what is queued, the shutdown bye last', function () {
     @unlink($path);
     @rmdir($dir);
     $tokens = array_values(array_map(fn ($m) => $m['token'], array_filter($got, fn ($m) => isset($m['pad']))));
-    assertEq(range(0, 49), $tokens, 'queued frames lost or reordered at kill');
+    assertEq(range(0, $sent - 1), $tokens, 'queued frames lost or reordered at kill');
     $last = end($got);
     assertEq(['bye', 'shutdown'], [$last['type'] ?? null, $last['reason'] ?? null], 'the shutdown bye was not delivered last');
 });

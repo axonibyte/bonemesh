@@ -125,7 +125,7 @@ test('F2: a queued retry is delivered once a route appears', function () {
 
     // Keep BOTH ends of the pair alive; a write to a socket whose peer has been
     // closed fails, which would wrongly look like an undeliverable retry.
-    $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    $pair = test_socket_pair();
     m4_inject_keyed($node, $ref, (int) $pair[0], $pair[0], 'peer', str_repeat("\x05", 32));
     m4_invoke($node, $ref, 'drainRetries', [m4_nowms() + 10000]);
     assertEq(0, count(m4_prop($node, $ref, 'pending')), 'deliverable retry not drained');
@@ -211,7 +211,7 @@ test('F5: two nodes rekey over a socketpair and keep delivering', function () {
     $m3 = $hsI->readMessage2WriteMessage3(m4_decode($m2));
     $hsR->readMessage3(m4_decode($m3));
 
-    [$sA, $sB] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$sA, $sB] = test_socket_pair();
     stream_set_blocking($sA, false);
     stream_set_blocking($sB, false);
     $idA = (int) $sA;

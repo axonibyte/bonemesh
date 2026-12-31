@@ -32,7 +32,7 @@ function hw_node(array $tun): array
 // Registers an established link to $label; returns [id, nodeSide, peerSide, open].
 function hw_link(Node $node, ReflectionClass $ref, string $label): array
 {
-    [$nodeSide, $peerSide] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$nodeSide, $peerSide] = test_socket_pair();
     stream_set_blocking($nodeSide, false);
     stream_set_blocking($peerSide, false);
     $keys = ['sendKey' => str_repeat("\0", 32), 'receiveKey' => str_repeat("\0", 32)];

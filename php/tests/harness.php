@@ -32,6 +32,18 @@ function test(string $name, callable $fn): void
     }
 }
 
+// A connected pair of stream sockets for a test. Unix-domain where PHP offers it;
+// PHP on Windows makes socket pairs only over loopback TCP (STREAM_PF_INET), and
+// fails a STREAM_PF_UNIX request.
+function test_socket_pair(): array
+{
+    $pair = stream_socket_pair(PHP_OS_FAMILY === 'Windows' ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    if ($pair === false) {
+        throw new \Exception('stream_socket_pair failed');
+    }
+    return $pair;
+}
+
 function assertTrue($cond, string $msg = ''): void
 {
     if (!$cond) {
