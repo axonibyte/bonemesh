@@ -104,3 +104,32 @@ test('keylog is silent when BONEMESH_KEYLOG is unset', function () {
     $m->invoke($node, 0, true, $is); // no path configured -> no-op, no error
     assertTrue(true);
 });
+
+// The key log holds session keys, so a node that creates it makes it its owner's
+// alone: mode 0600 (security.md §8). The umask is cleared first, so a permissive
+// creation mode cannot be hidden by a restrictive umask on the machine running
+// the suite, and the test checks the node put the umask back. Not registered on
+// Windows, where a file has no POSIX mode, rather than counted as a pass there.
+if (PHP_OS_FAMILY !== 'Windows') test('keylog is created owner-only', function () {
+    [$is, ] = kl_handshake();
+    $dir = sys_get_temp_dir() . '/bonemesh-klmode-' . getmypid();
+    @mkdir($dir);
+    $path = $dir . '/keys.log';
+    @unlink($path);
+    $old = umask(0);
+    try {
+        kl_write($path, true, $is);
+        $after = umask();
+    } finally {
+        umask($old);
+    }
+    clearstatcache();
+    $mode = file_exists($path) ? (fileperms($path) & 0777) : null;
+    $size = file_exists($path) ? filesize($path) : 0;
+    @unlink($path);
+    @rmdir($dir);
+    assertNotNull($mode, 'the key log was not created');
+    assertEq('600', decoct($mode), 'key log creation mode');
+    assertTrue($size > 0, 'the key log was created but nothing was written to it');
+    assertEq(0, $after, 'writing the key log left the umask changed');
+});

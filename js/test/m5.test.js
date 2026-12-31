@@ -68,3 +68,25 @@ test('keylog emits agreeing directional keys on both ends', async (t) => {
   }
   assert.notEqual(a['I2R'][1], a['R2I'][1], 'I2R and R2I keys identical');
 });
+
+// The key log holds session keys, so a node that creates it makes it its owner's
+// alone: mode 0600 (security.md §8). The umask is cleared first, so a permissive
+// creation mode cannot be hidden by a restrictive umask on the machine running
+// the suite; node:test runs each file in its own process, so this reaches no
+// other file's tests. Not on Windows, where a file has no POSIX mode.
+test('the key log is created owner-only', { skip: process.platform === 'win32' && 'no POSIX file mode on Windows' }, async (t) => {
+  const root = newRoot();
+  const alpha = await Node.start(config(root, 'alpha'), 0);
+  const beta = await Node.start(config(root, 'beta'), 0);
+  t.after(() => { alpha.kill(); beta.kill(); });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bmklog-'));
+  const fa = path.join(dir, 'a.keylog');
+  alpha.tun.keylogPath = fa;
+
+  const old = process.umask(0);
+  t.after(() => process.umask(old));
+  await alpha.connect('127.0.0.1', beta.port());
+  await waitFor(() => fs.existsSync(fa) && fs.statSync(fa).size > 0);
+  const mode = fs.statSync(fa).mode & 0o777;
+  assert.equal(mode, 0o600, `the key log was created with mode 0${mode.toString(8)}, want 0600`);
+});

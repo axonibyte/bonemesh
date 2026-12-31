@@ -20,11 +20,15 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.StandardProtocolFamily;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -32,6 +36,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -997,8 +1002,7 @@ public final class Node {
         + "BMX3_R2I_TRAFFIC_" + epoch + " " + th + " " + HEX.formatHex(r2i) + "\n";
     synchronized(keylogLock) {
       try {
-        Files.writeString(Path.of(tunables.keylogPath), lines, StandardCharsets.UTF_8,
-            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        appendKeylog(Path.of(tunables.keylogPath), lines);
       } catch(IOException ignored) {
         return;
       }
@@ -1006,6 +1010,21 @@ public final class Node {
     if(epoch == 0)
       System.err.println("WARNING: BONEMESH_KEYLOG is on; transport keys written to "
           + tunables.keylogPath + " — forward secrecy is defeated for anyone holding that file");
+  }
+
+  // Appends one key-log record in one write. The file holds session keys, so a
+  // file this creates is its owner's alone (security.md §8): mode 0600, given at
+  // creation so it is never briefly open to others. A file system without POSIX
+  // permissions (Windows) gets its default, the directory's inherited ACL.
+  static void appendKeylog(Path path, String lines) throws IOException {
+    FileAttribute<?>[] attrs = path.getFileSystem().supportedFileAttributeViews().contains("posix")
+        ? new FileAttribute<?>[] { PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")) }
+        : new FileAttribute<?>[0];
+    try(SeekableByteChannel ch = Files.newByteChannel(path,
+        Set.of(StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE), attrs)) {
+      ByteBuffer buf = ByteBuffer.wrap(lines.getBytes(StandardCharsets.UTF_8));
+      while(buf.hasRemaining()) ch.write(buf);
+    }
   }
 
   /** One authenticated, encrypted link to a neighbor. */

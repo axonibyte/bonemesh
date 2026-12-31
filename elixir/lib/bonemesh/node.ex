@@ -1352,7 +1352,7 @@ defmodule Bonemesh.Node do
     {i2r, r2i} = if initiator, do: {send_key, recv_key}, else: {recv_key, send_key}
     th = Base.encode16(h, case: :lower)
     line = fn dir, key -> "BMX3_#{dir}_TRAFFIC_#{epoch} #{th} #{Base.encode16(key, case: :lower)}\n" end
-    File.write!(path, line.("I2R", i2r) <> line.("R2I", r2i), [:append])
+    Bonemesh.Keylog.append(path, line.("I2R", i2r) <> line.("R2I", r2i))
 
     if epoch == 0 do
       IO.puts(:stderr, "WARNING: BONEMESH_KEYLOG is on; transport keys written to #{path} — forward secrecy is defeated for anyone holding that file")

@@ -20,6 +20,7 @@ import base64
 import errno
 import ipaddress
 import json
+import os
 import socket
 import sys
 import time
@@ -988,10 +989,20 @@ class Node:
         if not initiator:
             i2r, r2i = session.receive_key, session.send_key
         th = session.h.hex()
+        record = "".join(
+            f"BMX3_{direction}_TRAFFIC_{epoch} {th} {key.hex()}\n"
+            for direction, key in (("I2R", i2r), ("R2I", r2i))
+        ).encode("ascii")
+        # The file holds session keys, so a node that creates it makes it its
+        # owner's alone (security.md section 8): mode 0600, which open() in text
+        # mode cannot ask for. One write per record, so a record is never torn.
+        # On Windows the mode only decides the read-only attribute.
         try:
-            with open(path, "a", encoding="ascii") as fh:
-                for direction, key in (("I2R", i2r), ("R2I", r2i)):
-                    fh.write(f"BMX3_{direction}_TRAFFIC_{epoch} {th} {key.hex()}\n")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, record)
+            finally:
+                os.close(fd)
         except OSError:
             return
         # security.md section 8 says a node with the hook on warns "on every

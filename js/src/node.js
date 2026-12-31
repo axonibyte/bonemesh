@@ -651,7 +651,9 @@ export class Node {
     const th = Buffer.from(session.h).toString('hex');
     const line = (dir, key) => `BMX3_${dir}_TRAFFIC_${epoch} ${th} ${Buffer.from(key).toString('hex')}\n`;
     try {
-      fs.appendFileSync(path, line('I2R', i2r) + line('R2I', r2i));
+      // mode: the file holds session keys, so one this node creates is its owner's
+      // alone (security.md §8). On Windows only the read-only attribute follows it.
+      fs.appendFileSync(path, line('I2R', i2r) + line('R2I', r2i), { mode: 0o600 });
     } catch { return; }
     if (epoch === 0) {
       console.error(`WARNING: BONEMESH_KEYLOG is on; transport keys written to ${path} — forward secrecy is defeated for anyone holding that file`);

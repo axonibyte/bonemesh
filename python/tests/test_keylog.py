@@ -10,6 +10,11 @@ shared session keys, not just self-consistent bytes.
 """
 
 import asyncio
+import os
+import stat
+import sys
+
+import pytest
 
 from bonemesh.node import Node
 from bonemesh.transport import open_ciphertext
@@ -188,3 +193,33 @@ def test_the_keylog_warning_fires_on_every_session_not_once_per_node(run_async, 
     err = capsys.readouterr().err
     mine = [ln for ln in err.splitlines() if "BONEMESH_KEYLOG is on" in ln and str(alpha_log) in ln]
     assert len(mine) == 2, f"alpha opened 2 sessions and warned {len(mine)} time(s): {mine}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows files have no POSIX mode to assert")
+def test_the_key_log_is_created_owner_only(run_async, issue, monkeypatch, tmp_path):
+    """The file holds session keys, so a node that creates it makes it mode 0600.
+
+    The umask is cleared first, so a permissive creation mode cannot be hidden by
+    a restrictive umask on the machine running the suite.
+    """
+    path = tmp_path / "keys.log"
+
+    async def body():
+        monkeypatch.setenv("BONEMESH_KEYLOG", str(path))
+        beta = await Node.start(issue("beta"), 0)
+        alpha = await Node.start(issue("alpha"), 0)
+        try:
+            await alpha.connect("127.0.0.1", beta.port())
+            assert await until(lambda: path.exists() and path.stat().st_size > 0), \
+                "no key log was written"
+        finally:
+            alpha.kill()
+            beta.kill()
+
+    old = os.umask(0)
+    try:
+        run_async(body())
+    finally:
+        os.umask(old)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    assert mode == 0o600, f"the key log was created with mode {oct(mode)}, want 0o600"

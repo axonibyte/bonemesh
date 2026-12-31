@@ -618,7 +618,18 @@ final class Node
         $th = bin2hex($sess['h']);
         $line = fn(string $dir, string $key): string =>
             sprintf("BMX3_%s_TRAFFIC_%d %s %s\n", $dir, $epoch, $th, bin2hex($key));
-        file_put_contents($path, $line('I2R', $i2r) . $line('R2I', $r2i), FILE_APPEND);
+        // The file holds session keys, so one this node creates is its owner's
+        // alone (security.md §8): mode 0600. PHP's file functions take no
+        // creation mode, so the umask is narrowed for the one write and put back;
+        // a node is one synchronous process, so nothing else sees the change.
+        // On Windows the umask has no effect on access.
+        $umask = umask();
+        umask($umask | 0077);
+        try {
+            file_put_contents($path, $line('I2R', $i2r) . $line('R2I', $r2i), FILE_APPEND);
+        } finally {
+            umask($umask);
+        }
         if ($epoch === 0) {
             fwrite(STDERR, "WARNING: BONEMESH_KEYLOG is on; transport keys written to $path — forward secrecy is defeated for anyone holding that file\n");
         }

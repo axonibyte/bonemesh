@@ -341,6 +341,14 @@ encryption via a development-only hook (decision #5), modeled on TLS
 - The hook is **off by default**, and a node that has it on **logs a loud
   warning** on every session, because it defeats forward secrecy for anyone
   holding the file.
+- A node that **creates** the file creates it with mode **0600** (read and
+  write for its owner only), never wider however permissive the process umask
+  is (a stricter umask may narrow it further), because the file holds session
+  keys. A file that already exists is appended
+  to and its mode is left as the operator set it. On a platform without POSIX
+  file modes (Windows) the file gets the platform's default for a new file.
+  Each record (an epoch's two lines) is appended in one write, so a reader
+  never sees one node's record split by another's.
 - The bundled **`bonemesh-inspect`** tool reads a key-log plus a captured stream
   (`{"dir","frame":{seq,ct}}` NDJSON) and prints the decrypted inner JSON, so a
   capture + inspector reproduces v2's "watch the JSON go by" experience without

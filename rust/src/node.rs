@@ -1114,11 +1114,14 @@ fn write_keylog(inner: &Arc<Inner>, epoch: i64, i2r: &[u8], r2i: &[u8], h: &[u8]
         to_hex(r2i)
     );
     let _g = inner.keylog_mu.lock().unwrap();
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&inner.tun.keylog_path)
-    {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true);
+    // The file holds session keys, so one this node creates is its owner's
+    // alone (security.md §8). Windows has no file mode; the file gets the
+    // directory's inherited ACL, as in every port there.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    if let Ok(mut f) = opts.open(&inner.tun.keylog_path) {
         let _ = f.write_all(record.as_bytes());
     }
     if epoch == 0 {
@@ -2566,5 +2569,40 @@ mod keylog_tests {
             assert!(a[0].starts_with("BMX3_I2R_") && b[0].starts_with("BMX3_R2I_"), "a record was split: {pair:?}");
             assert_eq!(a[1], b[1], "a record's two lines came from different writers: {pair:?}");
         }
+    }
+
+    // The key log holds session keys, so a node that creates it makes it its
+    // owner's alone: mode 0600 (security.md §8). The umask is cleared for the
+    // write, so a permissive creation mode cannot be hidden by a restrictive
+    // umask on the machine running the suite. The umask is process-wide: files
+    // other tests create meanwhile are more open than usual, which nothing
+    // here asserts on. Unix only; Windows has no file mode.
+    #[cfg(unix)]
+    #[test]
+    fn the_key_log_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Umask(libc::mode_t);
+        impl Drop for Umask {
+            fn drop(&mut self) {
+                // SAFETY: umask only swaps the process's file-creation mask.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("bonemesh-keylog-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.log");
+        let _ = std::fs::remove_file(&path);
+        let inner = logging_to(&path.to_string_lossy());
+        {
+            // SAFETY: as above.
+            let _restore = Umask(unsafe { libc::umask(0) });
+            write_keylog(&inner, 1, &[1; 32], &[2; 32], &[3; 32]);
+        }
+        let meta = std::fs::metadata(&path).expect("the key log was not created");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the key log was created with mode {mode:o}, want 600");
+        assert!(meta.len() > 0, "the key log was created but nothing was written to it");
     }
 }
