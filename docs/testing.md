@@ -17,7 +17,7 @@ the normative wire it is all checked against, see
 |---|---|---|
 | 1, 2, 4 | Per-implementation unit behavior, contract and state-machine tests; corpus vectors mirrored in-code | each `<lang>/` tenant |
 | 2 (byte-exact) | Byte-exact agreement with the shared corpus — canonicalization, key schedule, hybrid agreement, framing, message schema, transport frame, PQC vectors, key-log capture — for every implementation, and again under a hostile non-UTF-8 charset | `interop/run-corpus-checks.sh`, root tenant and CI |
-| 3 | Source-as-data: the spec read as markdown, every implementation's constants, tunables and message types checked against it both ways | `interop/check-spec.sh` (one shared tool), root tenant and CI |
+| 3 | Source-as-data: the spec read as markdown, every implementation's constants, tunables and message types checked against it both ways, and its defined close reasons spec -> code | `interop/check-spec.sh` (one shared tool), root tenant and CI |
 | 5 | Node vs. a fault peer: survives a battery of malformed input and delivers nothing spurious | root interop tenant |
 | 6 | A mesh under a hostile network (netem latency + loss; iptables partition and heal) | root tenant, Linux guest only |
 | 7 | Seeded, replayable fuzzing over frames / handshake / transport | root tenant |
@@ -27,12 +27,13 @@ the normative wire it is all checked against, see
 | 11 | Long-horizon soak — sustained churn with the features cycling, run once per release | **gated**, never in the standard battery |
 | 12 | Emitted-message conformance: every field a node actually puts on the wire is one the spec names | root interop tenant |
 | 13 | Public API parity: every implementation exposes the same callable surface, and nothing the protocol does not denote | root interop tenant |
+| 14 | The pressure arm (D27): one node floods a live link far past the send mark, and every message is delivered whole, refused with a nak the origin sees, or lost only to a link that died; Python only, because the arm exists for the Python transport and the driver contract has no flood mode | root interop tenant |
 | 15 | Socket parity (`spec/protocol.md` §3.1): listen address, keepalive, address reuse, backlog and dial deadline read from outside each process; `TCP_NODELAY`, invisible from outside, is read back by each language's unit suite | root tenant, Linux guest only |
 
 Tiers 1, 2 and 4 live with each implementation; the byte-exact corpus comparison
 and tier 3 are shared but need the whole repository, so they live in `interop/`
-beside tiers 5–10 — the **interop battery** written once and run against every
-implementation as a black box. Tier 11 is a deliberate, opt-in soak.
+beside tiers 5–10 and 12–15 — the **interop battery** written once and run against
+every implementation as a black box. Tier 11 is a deliberate, opt-in soak.
 
 Why the corpus comparison is not inside a `<lang>/` tenant: a tenant syncs only its
 own subtree and cannot see `spec/corpus` at all. Each implementation's unit suite
@@ -49,14 +50,14 @@ digest-pinned container (or, for the root tenant, directly on a networked guest)
 | Tenant (`project`) | Manifest | Runs |
 |---|---|---|
 | `bonemesh-gonode` | `go/.reaper.toml` | `go test ./...` |
-| `bonemesh-rust` | `rust/.reaper.toml` | `cargo test --offline` |
+| `bonemesh-rust` | `rust/.reaper.toml` | `cargo clippy` (warnings as errors) for the host and for `x86_64-pc-windows-gnu`, then `cargo test --offline`, then the same suite built for Windows and run under Wine |
 | `bonemesh-js` | `js/.reaper.toml` | `node --test` |
 | `bonemesh-php` | `php/.reaper.toml` | `php tests/run.php` |
 | `bonemesh-elixir` | `elixir/.reaper.toml` | `mix test` |
 | `bonemesh-java` | `java/.reaper.toml` | `./gradlew --no-daemon test` |
 | `bonemesh-python` | `python/.reaper.toml` | `uv run pytest -q` + the dependency-licence gate |
 | `bonemesh-spec` | `spec/.reaper.toml` | the corpus conformance runner (`go test ./...` in `conformance/`) |
-| `bonemesh-interop` | `.reaper.toml` (root) | the interop battery: matrix + tiers 5–10 |
+| `bonemesh-interop` | `.reaper.toml` (root) | the corpus checks and tier 3, then the interop battery: matrix + tiers 5–10 and 12–15 |
 
 Beside the tiers, the root tenant also runs `ci/check-go-module.sh` (and its
 `--self-test`) before anything else: the Go module path `go get` resolves is a
@@ -98,11 +99,11 @@ check was learned twice for exactly that reason.
 
 The battery discovers drivers under `interop/drivers/*.sh`, **health-probes each
 one**, and keeps only the implementations whose toolchain is present — logging
-every skip, never silently narrowing. So the same scripts run seven-wide on a
-developer host that has all seven toolchains, and six-wide on the interop guest,
-which is `ubuntu-26.04` and has no Erlang/OTP 28, so **Elixir is skipped there
-and logged as `SKIP elixir`**; its interop is covered by the seven-wide runs on a
-host that has OTP 28.
+every skip, never silently narrowing. The interop guest (`ubuntu-26.04`) has all
+seven: since PR 13 (f762031), `interop/guest-setup.sh` installs Erlang/OTP 28 and
+Elixir, sha-pinned from builds.hex.pm, so the root tenant runs every tier
+seven-wide and a `SKIP elixir` there now means the provisioning broke. A developer
+host missing a toolchain still gets a narrower run, with each skip logged.
 
 Locally you can run a single tier directly (the drivers build what they need on
 first use):
@@ -110,10 +111,11 @@ first use):
 ```sh
 sh interop/run-corpus-checks.sh   # every corpus family x implementation, twice
 sh interop/check-spec.sh          # tier 3: the spec read as data, both directions
-sh interop/check-spec.sh --self-test   # prove that checker can fail (11 cases)
+sh interop/check-spec.sh --self-test   # prove that checker can fail (18 cases)
+sh interop/ensure-bin.sh --self-test   # prove a stale helper binary is rebuilt (D16)
 sh interop/run-matrix.sh --self-test   # prove the matrix oracle separates its 3 verdicts
 sh interop/run-matrix.sh          # the N×N live handshake/transport/delivery matrix
-sh interop/tier5.sh               # ... through tier10.sh
+sh interop/tier5.sh               # ... through tier10.sh, then tier12.sh to tier15.sh
 ```
 
 Two things worth knowing about what these prove, both new in 3.3.0.
@@ -136,10 +138,19 @@ in the root tenant's chain, so a corpus disagreement stops the battery before th
 expensive parts. Both self-test: `run-corpus-checks.sh --self-test` proves it fails
 on a broken *and* on a missing check, and `check-spec.sh --self-test` proves the
 spec checker fails on a dropped constant, an undocumented tunable, spec drift,
-corpus drift, and a reworded spec table.
+corpus drift, a reworded spec table, a defined close reason no implementation
+names (D22) and a field claimed for every inner object that the emitted-field
+allowlist denies (D24).
 
 Tier 6 needs Linux `tc`/netem + iptables as root, so off the guest it no-ops
-loudly. **Tier 10 is capability-gated**: each driver answers a `caps` subcommand
+loudly. Tier 15 needs Linux `ss`, iptables and ip6tables as root (it reads the
+listen queue and keepalive timers with `ss`), so it skips loudly off the guest
+too. The guest also reserves the harness's listen ports (34000–38999) from the
+kernel's outgoing-connection range, and setup fails if the reservation does not
+read back, because a port held as the source of an earlier connection looks free
+to the tiers' allocator (D37).
+
+**Tier 10 is capability-gated**: each driver answers a `caps` subcommand
 with the feature tokens it supports, and a scenario skips (loudly) any driver
 missing the capability it exercises — see [`../interop/README.md`](../interop/README.md)
 for the driver contract and the `--acks` / `--sessions` / `--capture`
@@ -181,6 +192,7 @@ standard tier trips them.
 | `BONEMESH_REKEY_MS` | `3600000` | Rekey a session at this age |
 | `BONEMESH_REKEY_FRAMES` | `65536` | Rekey when a direction's frame counter reaches this |
 | `BONEMESH_REKEY_TIMEOUT_MS` | `10000` | Abandon a stalled rekey, keeping the old keys |
+| `BONEMESH_SEND_HWM_BYTES` | `1048576` | A link's send mark: at or over this many unwritten bytes, a new send is refused and queued for retry (`0` = no mark; protocol.md §7) |
 | `BONEMESH_KEYLOG` | unset | When set to a path, a node writes its transport keys there (§7) |
 
 ---
