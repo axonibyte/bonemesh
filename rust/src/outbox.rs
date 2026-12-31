@@ -212,3 +212,83 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, w: TcpStream) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The writer's check between frames (issue #22). `write_all_until` asks
+    //! `give_up` only while the socket is full, so a small frame is written whole
+    //! without the in-write callback ever being consulted: the check between
+    //! frames is the only thing that keeps a writer that has given up from
+    //! starting the next frame. The in-write callback is covered by node.rs's
+    //! `close_gives_up_on_a_peer_that_never_reads`, which needs a full socket.
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    // Reads from `far` until `want` bytes have arrived or the stream ends.
+    fn read_exactly(far: &mut TcpStream, want: usize) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        while got.len() < want {
+            match far.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        got
+    }
+
+    // Three frames are queued. The first is written; then, with the other two
+    // queued, the flush deadline passes. The writer must stop there: neither
+    // queued frame may reach the peer, and the socket is shut.
+    #[test]
+    fn no_frame_starts_once_the_writer_has_given_up() {
+        let (near, mut far) = pair();
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let out = Outbox::new(near);
+
+        assert!(out.push(b"first\n".to_vec()));
+        assert_eq!(read_exactly(&mut far, 6), b"first\n", "the first frame never arrived");
+
+        // Hold the writer so it cannot take the next frames while they are
+        // staged, then queue them and pass the flush deadline in one step.
+        out.hold();
+        assert!(out.push(b"second\n".to_vec()));
+        assert!(out.push(b"third\n".to_vec()));
+        {
+            let (m, cv) = &*out.shared;
+            let mut st = m.lock().unwrap();
+            assert_eq!(st.q.len(), 2, "precondition: both frames are queued, unwritten");
+            st.closing = true;
+            st.flush_deadline = Some(Instant::now()); // give_up holds from here on
+            st.held = false;
+            cv.notify_all();
+        }
+
+        // Oracle 1: the peer sees the stream end, and no byte of either frame.
+        let mut rest = Vec::new();
+        let r = far.read_to_end(&mut rest);
+        assert!(r.is_ok(), "the socket was never shut: {r:?}");
+        assert!(
+            rest.is_empty(),
+            "a frame started after the writer gave up: {:?}",
+            String::from_utf8_lossy(&rest)
+        );
+
+        // Oracle 2: the writer itself stopped and dropped what it held.
+        let start = Instant::now();
+        while !out.finished() {
+            assert!(start.elapsed() < Duration::from_secs(2), "the writer never exited");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(out.queued(), 0, "the given-up writer kept its queue");
+        assert_eq!(out.queued_bytes(), 0, "the given-up writer still counts bytes");
+    }
+}
