@@ -1286,15 +1286,16 @@ defmodule Bonemesh.Node do
   # A literal address is that one address and is never handed to the resolver (D29,
   # see dial_address/1).
   #
-  # Order: Erlang has no getaddrinfo(AF_UNSPEC); :inet.getaddrs answers one family
-  # per call. So the IPv6 answers come first, then the IPv4 answers, each family in
-  # the order the resolver gave it. That is the order RFC 6724's default policy
-  # table gives getaddrinfo (IPv6 above IPv4 at equal scope), which is what the
-  # system resolver hands the other ports on a host with the default policy.
+  # Order: the resolver's own. :inet.getaddrs answers one family per call, so it
+  # cannot give that order. :net.getaddrinfo/1 is getaddrinfo(3) with AF_UNSPEC
+  # (OTP's own prim_net, not a NIF of ours), so the IPv4 and IPv6 answers come
+  # back interleaved exactly as the system resolver ranks them for the other
+  # ports.
   #
-  # `resolve` and `connect` are test seams with the shapes of
-  # :inet.getaddrs/3 and :gen_tcp.connect/4.
-  def dial_socket(host, port, resolve \\ &:inet.getaddrs/3, connect \\ &:gen_tcp.connect/4) do
+  # `resolve` and `connect` are test seams: resolve is (name, timeout_ms) ->
+  # {:ok, [ip]} | {:error, reason}, its list in the resolver's order; connect has
+  # the shape of :gen_tcp.connect/4.
+  def dial_socket(host, port, resolve \\ &resolve_host/2, connect \\ &:gen_tcp.connect/4) do
     deadline = now_ms() + @dial_deadline_ms
 
     case dial_addresses(dial_address(host), deadline, resolve) do
@@ -1306,15 +1307,45 @@ defmodule Bonemesh.Node do
   defp dial_addresses(ip, _deadline, _resolve) when is_tuple(ip), do: {:ok, [ip]}
 
   defp dial_addresses(name, deadline, resolve) do
-    {addrs, last_error} =
-      Enum.reduce([:inet6, :inet], {[], :nxdomain}, fn family, {acc, err} ->
-        case resolve.(name, family, max(deadline - now_ms(), 0)) do
-          {:ok, found} -> {acc ++ found, err}
-          {:error, reason} -> {acc, reason}
+    case resolve.(name, max(deadline - now_ms(), 0)) do
+      {:ok, []} -> {:error, :nxdomain}
+      other -> other
+    end
+  end
+
+  @doc false
+  # Resolves `name` with getaddrinfo(AF_UNSPEC) and returns its stream addresses
+  # in the order the resolver gave them, or {:error, :timeout} once `timeout` ms
+  # have passed. getaddrinfo cannot be interrupted, so it runs in a task that is
+  # abandoned, and killed when it returns, if it overruns. `getaddrinfo` is a
+  # test seam with the shape of :net.getaddrinfo/1.
+  def resolve_host(name, timeout, getaddrinfo \\ &:net.getaddrinfo/1) do
+    task =
+      Task.async(fn ->
+        try do
+          getaddrinfo.(name)
+        catch
+          kind, reason -> {:error, {kind, reason}}
         end
       end)
 
-    if addrs == [], do: {:error, last_error}, else: {:ok, addrs}
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, infos}} -> {:ok, stream_addresses(infos)}
+      {:ok, {:error, reason}} -> {:error, reason}
+      nil -> {:error, :timeout}
+    end
+  end
+
+  # getaddrinfo is called without hints, so it may list each address once per
+  # socket type (glibc, FreeBSD) or once with the type unspecified (Windows).
+  # Keeping the stream and unspecified entries is what a SOCK_STREAM hint would
+  # have returned, in the same order.
+  @non_stream [:dgram, :seqpacket, :raw, :rdm]
+  defp stream_addresses(infos) do
+    for %{family: family, addr: %{addr: ip}} = info <- infos,
+        family in [:inet, :inet6],
+        Map.get(info, :socktype) not in @non_stream,
+        do: ip
   end
 
   defp dial_each(addrs, port, deadline, connect, last_error \\ :timeout)

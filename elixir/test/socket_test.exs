@@ -275,13 +275,15 @@ defmodule Bonemesh.SocketTest do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  defp resolver(answers, delay_ms \\ 0) do
+  # A resolver seam: records the name and the timeout it was given, takes
+  # `delay_ms`, then gives `answer`, a list already in the resolver's order.
+  defp resolver(answer, delay_ms \\ 0) do
     me = self()
 
-    fn name, family, timeout ->
-      Kernel.send(me, {:resolve, name, family, timeout})
+    fn name, timeout ->
+      Kernel.send(me, {:resolve, name, timeout})
       Process.sleep(delay_ms)
-      Map.fetch!(answers, family)
+      answer
     end
   end
 
@@ -306,9 +308,11 @@ defmodule Bonemesh.SocketTest do
     end
   end
 
-  test "dial tries IPv6 answers then IPv4, one at a time, each with all that remains of one 5 s deadline" do
-    # Each lookup takes 100 ms, so resolution visibly spends the same deadline.
-    resolve = resolver(%{inet6: {:ok, [@a6]}, inet: {:ok, [@a4a, @a4b]}}, 100)
+  test "dial tries addresses in the resolver's order, one at a time, each with all that remains of one 5 s deadline" do
+    # IPv4 first and the families interleaved, as a resolver preferring IPv4
+    # (an /etc/gai.conf precedence line, say) answers. The lookup takes 100 ms,
+    # so resolution visibly spends the same deadline.
+    resolve = resolver({:ok, [@a4a, @a6, @a4b]}, 100)
 
     connect =
       recording_connect(fn
@@ -319,13 +323,12 @@ defmodule Bonemesh.SocketTest do
     started = now()
     assert Node.dial_socket("peer.example", 4711, resolve, connect) == {:ok, :socket}
 
-    assert_received {:resolve, ~c"peer.example", :inet6, t6}
-    assert_received {:resolve, ~c"peer.example", :inet, t4}
-    assert t6 > 4900 and t6 <= 5000, "the IPv6 lookup was not given the dial's deadline: #{t6}"
-    assert t4 > 4800 and t4 <= 4900, "the IPv4 lookup was not given what remains of it: #{t4}"
+    assert_received {:resolve, ~c"peer.example", t}
+    refute_received {:resolve, _, _}, "the dial asked the resolver more than once"
+    assert t > 4900 and t <= 5000, "the lookup was not given the dial's deadline: #{t}"
 
     tried = attempts()
-    assert Enum.map(tried, & &1.ip) == [@a6, @a4a, @a4b]
+    assert Enum.map(tried, & &1.ip) == [@a4a, @a6, @a4b]
     # Sequential: every attempt ran in the caller, and none started before the one
     # before it ended.
     assert Enum.all?(tried, &(&1.pid == self())), "an attempt ran in another process"
@@ -333,14 +336,14 @@ defmodule Bonemesh.SocketTest do
     # One deadline, not divided: the first attempt may use (almost) all 5 s, and
     # each later one gets what remains -- about 300 ms less each time.
     [first, second, third] = Enum.map(tried, & &1.timeout)
-    assert first > 4700 and first <= 4800, "first attempt got #{first} ms, not all that remained after resolving"
+    assert first > 4800 and first <= 4900, "first attempt got #{first} ms, not all that remained after resolving"
     assert_in_delta second, 5000 - (Enum.at(tried, 1).t0 - started), 20
     assert_in_delta third, 5000 - (Enum.at(tried, 2).t0 - started), 20
     assert second < first - 250 and third < second - 250
   end
 
   test "dial makes no further attempt once the deadline is spent" do
-    resolve = resolver(%{inet6: {:ok, [@a6]}, inet: {:ok, [@a4a]}})
+    resolve = resolver({:ok, [@a6, @a4a]})
 
     # The first attempt uses everything it is given, as a black-holed SYN would.
     connect = recording_connect(fn _, _, _, timeout -> Process.sleep(timeout) && {:error, :timeout} end)
@@ -352,26 +355,22 @@ defmodule Bonemesh.SocketTest do
     assert Enum.map(attempts(), & &1.ip) == [@a6]
   end
 
-  test "dial skips a family that does not resolve, and reports the error when none does" do
-    resolve = resolver(%{inet6: {:error, :nxdomain}, inet: {:ok, [@a4a]}})
+  test "dial reports the resolver's error, and an empty answer as nxdomain, without an attempt" do
     connect = recording_connect(fn _, _, _, _ -> {:ok, :socket} end)
-    assert Node.dial_socket("peer.example", 4711, resolve, connect) == {:ok, :socket}
-    assert Enum.map(attempts(), & &1.ip) == [@a4a]
-
-    resolve = resolver(%{inet6: {:error, :nxdomain}, inet: {:error, :nxdomain}})
-    assert Node.dial_socket("peer.example", 4711, resolve, connect) == {:error, :nxdomain}
+    assert Node.dial_socket("peer.example", 4711, resolver({:error, :enoname}), connect) == {:error, :enoname}
+    assert Node.dial_socket("peer.example", 4711, resolver({:ok, []}), connect) == {:error, :nxdomain}
     assert attempts() == []
   end
 
   test "dial of a literal address makes one attempt at it and never resolves" do
-    resolve = fn _, _, _ -> flunk("a literal address was handed to the resolver") end
+    resolve = fn _, _ -> flunk("a literal address was handed to the resolver") end
     connect = recording_connect(fn _, _, _, _ -> {:error, :econnrefused} end)
     assert Node.dial_socket("::1", 4711, resolve, connect) == {:error, :econnrefused}
     assert Enum.map(attempts(), & &1.ip) == [@lo6]
   end
 
   test "dial connects each address in its own family with nodelay on and keepalive off" do
-    resolve = resolver(%{inet6: {:ok, [@a6]}, inet: {:ok, [@a4a]}})
+    resolve = resolver({:ok, [@a6, @a4a]})
     me = self()
 
     connect = fn ip, _, opts, _ ->
@@ -386,18 +385,73 @@ defmodule Bonemesh.SocketTest do
     for o <- [o6, o4], do: assert({:nodelay, true} in o and {:keepalive, false} in o)
   end
 
-  test "a real dial of localhost falls from a refused ::1 through to 127.0.0.1" do
-    # Precondition: localhost resolves to ::1 here, so the first attempt really is
-    # an IPv6 one that nothing answers. Without it this test would prove nothing.
-    assert {:ok, [@lo6 | _]} = :inet.getaddrs(~c"localhost", :inet6), "localhost has no ::1 on this host"
+  # --- The default resolver: one getaddrinfo(AF_UNSPEC), its order kept ---
+
+  defp info(ip, socktype) do
+    family = if tuple_size(ip) == 8, do: :inet6, else: :inet
+    %{family: family, socktype: socktype, protocol: :tcp, addr: %{family: family, port: 0, addr: ip}}
+  end
+
+  test "the resolver keeps getaddrinfo's order across families, one entry per stream address" do
+    # Shaped as FreeBSD and glibc answer without hints (each address once per
+    # socket type), IPv4 ranked first, then one address with the socket type left
+    # unspecified, as Windows answers.
+    infos =
+      for(ip <- [@a4a, @a6], type <- [:dgram, :stream, :seqpacket], do: info(ip, type)) ++
+        [info(@a4b, 0)]
+
+    me = self()
+
+    getaddrinfo = fn name ->
+      Kernel.send(me, {:getaddrinfo, name})
+      {:ok, infos}
+    end
+
+    assert Node.resolve_host(~c"peer.example", 5000, getaddrinfo) == {:ok, [@a4a, @a6, @a4b]}
+    assert_received {:getaddrinfo, ~c"peer.example"}
+    refute_received {:getaddrinfo, _}
+  end
+
+  test "the resolver passes getaddrinfo's error on, and gives up at its timeout" do
+    assert Node.resolve_host(~c"x", 5000, fn _ -> {:error, :enoname} end) == {:error, :enoname}
+
+    slow = fn _ -> Process.sleep(2000) && {:ok, [info(@a4a, :stream)]} end
+    started = now()
+    assert Node.resolve_host(~c"x", 100, slow) == {:error, :timeout}
+    elapsed = now() - started
+    assert elapsed >= 100 and elapsed < 400, "the lookup took #{elapsed} ms against a 100 ms timeout"
+  end
+
+  test "the real resolver answers both families of localhost from one lookup" do
+    # Oracle for content: :inet.getaddrs, one family per call, independently.
+    # Order is the seam test's to prove; this proves the default resolver really
+    # is AF_UNSPEC (one lookup, both families), not one family.
+    {:ok, v4} = :inet.getaddrs(~c"localhost", :inet)
+    {:ok, v6} = :inet.getaddrs(~c"localhost", :inet6)
+    assert @lo4 in v4 and @lo6 in v6, "localhost lacks 127.0.0.1 or ::1 here, so this test would prove nothing"
+
+    assert {:ok, addrs} = Node.resolve_host(~c"localhost", 5000)
+    assert @lo4 in addrs and @lo6 in addrs
+    assert Enum.all?(addrs, &(&1 in v4 or &1 in v6))
+  end
+
+  test "a real dial of localhost tries the resolver's answers in order until 127.0.0.1 connects" do
+    # Only 127.0.0.1 listens, so every address the resolver ranks above it is
+    # tried and refused first: ::1 on a host with the default RFC 6724 policy, and
+    # nothing on one that ranks IPv4 first (as FreeBSD's ip6addrctl does in a jail
+    # without IPv6). That the order is the resolver's own is the seam tests' to
+    # prove; this proves a real dial takes the real resolver's list as it comes.
+    assert {:ok, addrs} = Node.resolve_host(~c"localhost", 5000)
+    assert @lo4 in addrs, "localhost has no 127.0.0.1 here"
+    expected = Enum.take_while(addrs, &(&1 != @lo4)) ++ [@lo4]
 
     {:ok, l} = :gen_tcp.listen(0, [{:ip, @lo4} | @raw])
     {:ok, lport} = :inet.port(l)
     connect = recording_connect(&:gen_tcp.connect/4)
 
-    assert {:ok, s} = Node.dial_socket("localhost", lport, &:inet.getaddrs/3, connect)
+    assert {:ok, s} = Node.dial_socket("localhost", lport, &Node.resolve_host/2, connect)
     assert {:ok, {@lo4, ^lport}} = :inet.peername(s)
-    assert [%{ip: @lo6}, %{ip: @lo4}] = attempts()
+    assert Enum.map(attempts(), & &1.ip) == expected
     :gen_tcp.close(s)
     :gen_tcp.close(l)
   end
