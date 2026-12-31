@@ -41,6 +41,12 @@ type Config struct {
 	// receives to a newline-delimited JSON file as {"dir","frame"} — the
 	// capture bonemesh-inspect reads. A debugging aid, off unless set.
 	CapturePath string
+	// ListenHost is the address the listener binds (protocol.md §3.1). Unset
+	// means `::` with IPV6_V6ONLY cleared, so one socket takes IPv6 and IPv4
+	// (as v4-mapped) peers, falling back to 0.0.0.0 only if the host has no
+	// IPv6. A host set here is bound as given or Start fails; it never falls
+	// back.
+	ListenHost string
 }
 
 type link struct {
@@ -104,9 +110,9 @@ type pendingSend struct {
 	delay      int64
 }
 
-// Start starts a node listening on port (0 for ephemeral).
+// Start starts a node listening on cfg.ListenHost and port (0 for ephemeral).
 func Start(cfg Config, port int) (*Node, error) {
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	l, err := listen(cfg.ListenHost, port)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +189,7 @@ func (n *Node) Broadcast(payload any) int {
 
 // Connect dials a peer and completes the handshake as initiator.
 func (n *Node) Connect(host string, port int) (string, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 5*time.Second)
+	conn, err := dialPeer(host, port)
 	if err != nil {
 		return "", err
 	}
@@ -427,6 +433,10 @@ func (n *Node) acceptLoop() {
 		conn, err := n.listener.Accept()
 		if err != nil {
 			return
+		}
+		if err := tuneConn(conn); err != nil {
+			conn.Close() // §3.1 options could not be set: refuse the session
+			continue
 		}
 		go n.respond(conn)
 	}

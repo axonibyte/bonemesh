@@ -124,7 +124,7 @@ func config(f map[string]string) node.Config {
 	idPriv := decodeB64(read(f["id-priv"]))
 	cert := loadCert(f["cert"])
 	label, _ := cert["label"].(string)
-	return node.Config{Label: label, Mesh: f["mesh"], RootPublic: rootPub, Cert: cert, IDPrivate: idPriv, CapturePath: f["capture"]}
+	return node.Config{Label: label, Mesh: f["mesh"], RootPublic: rootPub, Cert: cert, IDPrivate: idPriv, CapturePath: f["capture"], ListenHost: f["listen-host"]}
 }
 
 func listen(f map[string]string) {
