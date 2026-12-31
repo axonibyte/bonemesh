@@ -11,16 +11,29 @@ guests = ["ubuntu-26.04"]
 exec = "container"
 
 [build]
-# node:24-bookworm-slim, pinned by manifest-list digest. A version sanity check;
-# there is no compile or dependency step.
-image = "docker.io/library/node@sha256:ba849c60be29959425b8734d57b8b4b7d56f98edd9504c9af091d5281095a71e"
+# node:24.20.0-trixie-slim, pinned by manifest-list digest: the same Node 24.20.0
+# as the bookworm image this replaced, on Debian trixie, whose Wine is 10, for the
+# Windows run below. A version sanity check; there is no compile or dependency
+# step.
+image = "docker.io/library/node@sha256:50c3b2f6988dfc307b86e5301d69611af31f4789bdf232863b07d3b02fe55ae0"
 cmd = "node --version"
+# win holds the Windows Node download and the Wine prefix: they are too large for
+# the guest's root disk.
+cache = ["win"]
 
 [run]
 # No pipe into tee: /bin/sh may be dash (no pipefail, no PIPESTATUS), and the
 # suite's exit status is the whole point. Redirect to a file, capture the real
 # status, echo the log for the live view, then re-raise the status.
-cmd = "node --test > \"$REAPER_OUT\"/nodetest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/nodetest.log; exit $s"
+#
+# Then the same suite under Wine 10 (Debian trixie's, 64-bit loader), with the
+# official Windows build of the same Node 24.20.0, pinned by sha256 from
+# nodejs.org's SHASUMS256.txt, running the same built-in test runner over the same
+# files. This container does not keep what [build] installed, so Wine is
+# installed here. Wine runs Winsock over Linux sockets: it proves Node's Windows
+# networking paths and Windows' IPV6_V6ONLY-on default, but not a real Windows
+# kernel's quirks. Both suites always run; the step fails if either does.
+cmd = "node --test > \"$REAPER_OUT\"/nodetest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/nodetest.log; C=\"$REAPER_CACHE_WIN\"; Z=\"$C/node-v24.20.0-win-x64.zip\"; SUM=6cac9ffbca8f6a47091e4b5c772e0606049c3871cb67d900c0cedde630e545ba; W=/usr/lib/wine/wine64; w=1; { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 unzip curl ca-certificates >/dev/null && $W --version && { echo \"$SUM  $Z\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$Z\" https://nodejs.org/dist/v24.20.0/node-v24.20.0-win-x64.zip; } && echo \"$SUM  $Z\" | sha256sum -c && rm -rf \"$C/node\" && mkdir \"$C/node\" && unzip -q \"$Z\" -d \"$C/node\" && export WINEPREFIX=\"$C/wineprefix\" && rm -rf \"$WINEPREFIX\" && { WINEDEBUG=-all $W wineboot --init >/dev/null 2>&1; true; } && WINEDEBUG=-all $W \"$C\"/node/node-v24.20.0-win-x64/node.exe -p 'process.platform + \" \" + process.version' && WINEDEBUG=-all $W \"$C\"/node/node-v24.20.0-win-x64/node.exe --test; } > \"$REAPER_OUT\"/winetest.log 2>&1 && w=0; cat \"$REAPER_OUT\"/winetest.log; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [resources]
 cores = 4
