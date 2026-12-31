@@ -2,7 +2,8 @@
 //! implements the neutral driver contract (interop/README.md): `keygen`,
 //! `listen`, and `connect` modes over shared, implementation-independent key
 //! and certificate files. The harness pairs it with any other driver without
-//! knowing which is which.
+//! knowing which is which. Every mode that starts a listener takes an optional
+//! `--listen-host H` (protocol.md §3.1); unset binds `::` dual-stack.
 
 use std::collections::HashMap;
 use std::fs;
@@ -58,6 +59,9 @@ fn config(f: &HashMap<String, String>) -> Config {
         root_public,
         cert,
         id_private,
+        // Optional on every mode that starts a listener (listen, connect, mesh):
+        // unset keeps the protocol.md §3.1 default, `::` dual-stack.
+        listen_host: f.get("listen-host").cloned(),
     }
 }
 

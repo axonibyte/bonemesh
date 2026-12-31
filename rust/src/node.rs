@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::handshake::Handshake;
 use crate::outbox::Outbox;
 use crate::routing;
+use crate::sockets;
 use crate::transport::Transport;
 use crate::{chunk, frame, message};
 
@@ -33,6 +34,11 @@ pub struct Config {
     pub root_public: Vec<u8>,
     pub cert: Value,
     pub id_private: [u8; 32],
+    /// The address the listener binds (protocol.md §3.1). `None` binds `::` with
+    /// `IPV6_V6ONLY` cleared, so one socket takes IPv6 and IPv4 peers, and falls
+    /// back to `0.0.0.0` only when the host has no IPv6. An address set here is
+    /// bound as given or `start` fails; it never falls back.
+    pub listen_host: Option<String>,
 }
 
 struct Link {
@@ -143,13 +149,16 @@ fn env_i64(name: &str, fallback: i64) -> i64 {
 pub struct Node {
     inner: Arc<Inner>,
     port: u16,
+    /// Where kill() connects to wake the accept loop (see sockets::wake_addr).
+    wake: std::net::SocketAddr,
 }
 
 impl Node {
     /// Starts a node listening on `port` (0 for an ephemeral port).
     pub fn start(config: Config, port: u16) -> std::io::Result<Node> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
-        let port = listener.local_addr()?.port();
+        let listener = sockets::listen(config.listen_host.as_deref(), port)?;
+        let bound = listener.local_addr()?;
+        let port = bound.port();
         let label = config.label.clone();
         let inner = Arc::new(Inner {
             config,
@@ -183,7 +192,7 @@ impl Node {
             }
         });
 
-        Ok(Node { inner, port })
+        Ok(Node { inner, port, wake: sockets::wake_addr(bound) })
     }
 
     /// The port this node listens on.
@@ -200,7 +209,7 @@ impl Node {
 
     /// Dials a peer and completes the handshake as initiator. Returns the peer label.
     pub fn connect(&self, host: &str, port: u16) -> Result<String, String> {
-        let stream = TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
+        let stream = sockets::dial(host, port).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         let mut write = stream;
@@ -435,11 +444,18 @@ impl Node {
         }
 
         // Unblock the accept loop so it observes `stop`, exits, and frees the port.
-        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        let _ = std::net::TcpStream::connect(self.wake);
     }
 }
 
+// For tests that build a Node around a bare Inner with no listener: kill() is
+// never called on those, so the wake address is never dialed.
+#[cfg(test)]
+const UNUSED_WAKE: std::net::SocketAddr =
+    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
+
 fn respond(inner: &Arc<Inner>, stream: TcpStream) -> Result<(), String> {
+    sockets::tune(&stream).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut write = stream;
@@ -1209,6 +1225,7 @@ mod lifecycle_tests {
                 root_public: vec![],
                 cert: Value::Null,
                 id_private: [0u8; 32],
+                listen_host: None,
             },
             tun: load_tunables(),
             links: Mutex::new(HashMap::new()),
@@ -1233,6 +1250,7 @@ mod lifecycle_tests {
                 root_public: vec![],
                 cert: Value::Null,
                 id_private: [0u8; 32],
+                listen_host: None,
             },
             tun: Tunables {
                 probe_timeout_ms,
@@ -1283,6 +1301,7 @@ mod lifecycle_tests {
                 root_public: vec![],
                 cert: Value::Null,
                 id_private: [0u8; 32],
+                listen_host: None,
             },
             tun: Tunables {
                 probe_timeout_ms: 1_000_000,
@@ -1372,7 +1391,7 @@ mod lifecycle_tests {
     #[test]
     fn retry_disabled_send_is_followed_by_no_nak() {
         let inner = inner_retry(0);
-        let n = Node { inner: inner.clone(), port: 0 };
+        let n = Node { inner: inner.clone(), port: 0, wake: UNUSED_WAKE };
         let acks = n.add_ack_listener();
         assert!(!n.send("ghost", json!({"x": 1})), "a send with no route reported it was handed to a next hop");
         drain_retries(&inner, now_millis() + 1_000);
@@ -1582,6 +1601,7 @@ mod transport_fault_tests {
                 root_public: vec![],
                 cert: Value::Null,
                 id_private: [0u8; 32],
+                listen_host: None,
             },
             tun: load_tunables(),
             links: Mutex::new(HashMap::new()),
@@ -1765,6 +1785,7 @@ mod sendlock_tests {
                 root_public: vec![],
                 cert: Value::Null,
                 id_private: [0u8; 32],
+                listen_host: None,
             },
             tun,
             links: Mutex::new(HashMap::new()),
@@ -1823,7 +1844,8 @@ mod sendlock_tests {
         let (ra, rb) = (BufReader::new(ca.try_clone().unwrap()), BufReader::new(cb.try_clone().unwrap()));
         assert!(register(&ia, "b", ca, ra, transport(), true, ""));
         assert!(register(&ib, "a", cb, rb, transport(), false, ""));
-        let (na, nb) = (Node { inner: ia.clone(), port: 0 }, Node { inner: ib.clone(), port: 0 });
+        let na = Node { inner: ia.clone(), port: 0, wake: UNUSED_WAKE };
+        let nb = Node { inner: ib.clone(), port: 0, wake: UNUSED_WAKE };
 
         let (done_tx, done_rx) = channel();
         for (node, to) in [(na, "b"), (nb, "a")] {
@@ -1993,6 +2015,7 @@ mod hwm_tests {
                 root_public: vec![],
                 cert: Value::Null,
                 id_private: [0u8; 32],
+                listen_host: None,
             },
             tun: Tunables { retry_max_ms: 100_000, send_hwm, ..load_tunables() },
             links: Mutex::new(HashMap::new()),
@@ -2005,7 +2028,7 @@ mod hwm_tests {
             keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         });
-        Node { inner, port: 0 }
+        Node { inner, port: 0, wake: UNUSED_WAKE }
     }
 
     fn transport() -> Transport {
@@ -2248,5 +2271,63 @@ mod hwm_tests {
         }
         assert_eq!(queued(&n, "peer"), 0, "bytes still counted after the backlog was written");
         assert!(n.send("peer", json!({"x": 2})), "a drained link was refused");
+    }
+}
+
+// protocol.md §3.1 on the sockets a running node actually holds: the one it
+// dialed and the one it accepted, read back from each end's registered link.
+// What this does not prove: that SO_KEEPALIVE is cleared rather than inherited
+// off. Both ends start with it off, so only the sockets::tests unit test, which
+// turns it on first, can see a missing clear.
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use crate::{cert, crypto};
+    use crate::sockets::tests::{k, opt_on};
+    use std::time::Instant;
+
+    fn config(root_priv: &[u8; 32], root_pub: &[u8], label: &str) -> Config {
+        let (pub_key, priv_seed) = crypto::mldsa65_generate();
+        let now = now_secs();
+        let c = cert::sign(cert::build("m", label, &pub_key, now - 100, now + 100_000), root_priv);
+        Config {
+            label: label.into(),
+            mesh: "m".into(),
+            root_public: root_pub.to_vec(),
+            cert: c,
+            id_private: priv_seed,
+            // Explicit, so this runs on a host without IPv6 too; the default
+            // listener has its own tests in sockets.rs.
+            listen_host: Some("127.0.0.1".into()),
+        }
+    }
+
+    fn link_stream_opts(n: &Node, peer: &str) -> (bool, bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(l) = n.inner.links.lock().unwrap().get(peer) {
+                let l = l.lock().unwrap();
+                let s = l.out.stream();
+                return (
+                    opt_on(s, k::IPPROTO_TCP, k::TCP_NODELAY),
+                    opt_on(s, k::SOL_SOCKET, k::SO_KEEPALIVE),
+                );
+            }
+            assert!(Instant::now() < end, "{peer} never registered");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn dialed_and_accepted_sockets_have_nodelay_and_no_keepalive() {
+        let (root_pub, root_priv) = crypto::mldsa87_generate();
+        let alpha = Node::start(config(&root_priv, &root_pub, "alpha"), 0).unwrap();
+        let beta = Node::start(config(&root_priv, &root_pub, "beta"), 0).unwrap();
+        alpha.connect("127.0.0.1", beta.port()).unwrap();
+
+        assert_eq!(link_stream_opts(&alpha, "beta"), (true, false), "dialed socket: (TCP_NODELAY, SO_KEEPALIVE)");
+        assert_eq!(link_stream_opts(&beta, "alpha"), (true, false), "accepted socket: (TCP_NODELAY, SO_KEEPALIVE)");
+        alpha.kill();
+        beta.kill();
     }
 }

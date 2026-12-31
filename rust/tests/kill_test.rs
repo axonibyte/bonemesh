@@ -26,6 +26,7 @@ fn config(root_priv: &[u8; 32], root_pub: &[u8], label: &str) -> Config {
         root_public: root_pub.to_vec(),
         cert: c,
         id_private: priv_seed,
+        listen_host: None,
     }
 }
 

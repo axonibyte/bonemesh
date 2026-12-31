@@ -75,6 +75,12 @@ impl Outbox {
         Outbox { shared, stream }
     }
 
+    /// The link's socket, so a test can read its options back.
+    #[cfg(test)]
+    pub(crate) fn stream(&self) -> &TcpStream {
+        &self.stream
+    }
+
     /// Queues one encoded frame. Returns false once the outbox is closing or its
     /// writer has failed, so a caller learns the frame will never be written.
     pub(crate) fn push(&self, bytes: Vec<u8>) -> bool {

@@ -1,0 +1,466 @@
+//! Socket behavior every implementation shares (protocol.md §3.1).
+//!
+//! std's defaults are not the contract: `TcpListener::bind` takes one address
+//! family, leaves `IPV6_V6ONLY` at the host's default (on on FreeBSD), and asks
+//! for a fixed backlog of 128; `TcpStream::connect` has no deadline at all; and
+//! `TCP_NODELAY` and `SO_KEEPALIVE` are whatever the kernel starts with. Each of
+//! those is observable from a peer, so each is set here explicitly rather than
+//! inherited. std cannot clear `IPV6_V6ONLY` before bind or choose a backlog,
+//! so the listening socket is built by the platform half (libc on Unix, our own
+//! Winsock FFI on Windows) and handed to std; the rest uses std where it can.
+
+use std::ffi::c_int;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as sys;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as sys;
+
+use sys::{bind_one, host_lacks_ipv6};
+
+/// The listen backlog every implementation requests (§3.1). The kernel caps it at
+/// its own maximum, so all seven end with the queue the host allows.
+pub(crate) const LISTEN_BACKLOG: c_int = 65535;
+
+/// One deadline for a whole dial, across every resolved address (§3.1).
+pub(crate) const DIAL_BUDGET: Duration = Duration::from_secs(5);
+
+/// Binds the node's listener: `listen_host` as given, or, when it is unset, `::`
+/// dual-stack, falling back to `0.0.0.0` only when the host has no IPv6.
+pub(crate) fn listen(listen_host: Option<&str>, port: u16) -> io::Result<TcpListener> {
+    listen_with(listen_host, port, bind_one)
+}
+
+/// [`listen`] with the per-address bind supplied, so the fallback decision can be
+/// tested on a host that has IPv6.
+pub(crate) fn listen_with(
+    listen_host: Option<&str>,
+    port: u16,
+    mut bind: impl FnMut(SocketAddr) -> io::Result<TcpListener>,
+) -> io::Result<TcpListener> {
+    match listen_host {
+        Some(host) => {
+            // An address the caller chose is bound as given or the start fails.
+            let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, format!("{host} resolved to no address"))
+            })?;
+            bind(addr)
+        }
+        None => match bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
+            Err(e) if host_lacks_ipv6(&e) => bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
+            other => other,
+        },
+    }
+}
+
+/// Sets the per-connection options §3.1 fixes, on an accepted or a dialed socket.
+pub(crate) fn tune(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    sys::clear_keepalive(stream)
+}
+
+/// Dials `host:port`: resolves it, then tries each address in the resolver's
+/// order, one at a time, all under one [`DIAL_BUDGET`]. The returned stream is
+/// already [`tune`]d.
+///
+/// Resolution is counted against the budget but cannot be cut short by it: std's
+/// resolver is a blocking getaddrinfo with no timeout.
+pub(crate) fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+    let start = Instant::now();
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let budget = DIAL_BUDGET.saturating_sub(start.elapsed());
+    let stream = dial_with(&addrs, budget, Instant::now, TcpStream::connect_timeout)?;
+    tune(&stream)?;
+    Ok(stream)
+}
+
+/// The address loop of [`dial`], with the clock and the per-address connector
+/// supplied so the sequencing and the shared deadline can be tested exactly.
+///
+/// Each attempt gets everything that remains of `budget`, not a share of it, and
+/// no address is tried once the budget is spent.
+pub(crate) fn dial_with(
+    addrs: &[SocketAddr],
+    budget: Duration,
+    now: impl Fn() -> Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
+    let deadline = now() + budget;
+    let mut last = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            // connect_timeout refuses a zero duration; the budget is simply gone.
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "dial deadline passed"));
+        }
+        match connect(addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "host resolved to no address")))
+}
+
+/// The address `kill()` connects to so the blocked accept loop wakes: the bound
+/// address itself, or 127.0.0.1 for either wildcard. A `::` listener here always
+/// has `IPV6_V6ONLY` cleared, so IPv4 loopback reaches it as a v4-mapped peer.
+/// A fixed 127.0.0.1 never reaches a listener bound to `::1`.
+pub(crate) fn wake_addr(bound: SocketAddr) -> SocketAddr {
+    let ip = if bound.ip().is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { bound.ip() };
+    SocketAddr::new(ip, bound.port())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    // The constants the tests need, spelled out per platform here rather than
+    // taken from the code under test, so a wrong value there cannot agree with
+    // itself.
+    #[cfg(unix)]
+    pub(crate) mod k {
+        pub(crate) use libc::{
+            EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, ECONNREFUSED, EPROTONOSUPPORT, ETIMEDOUT, IPPROTO_IPV6,
+            IPPROTO_TCP, IPV6_V6ONLY, SOL_SOCKET, SO_KEEPALIVE, SO_REUSEADDR, TCP_NODELAY,
+        };
+    }
+    #[cfg(windows)]
+    pub(crate) mod k {
+        pub(crate) const SOL_SOCKET: i32 = 0xffff;
+        pub(crate) const SO_REUSEADDR: i32 = 4;
+        pub(crate) const SO_KEEPALIVE: i32 = 8;
+        pub(crate) const IPPROTO_TCP: i32 = 6;
+        pub(crate) const TCP_NODELAY: i32 = 1;
+        pub(crate) const IPPROTO_IPV6: i32 = 41;
+        pub(crate) const IPV6_V6ONLY: i32 = 27;
+        pub(crate) const EAFNOSUPPORT: i32 = 10047;
+        pub(crate) const EADDRNOTAVAIL: i32 = 10049;
+        pub(crate) const EPROTONOSUPPORT: i32 = 10043;
+        pub(crate) const EADDRINUSE: i32 = 10048;
+        pub(crate) const EACCES: i32 = 10013;
+        pub(crate) const ECONNREFUSED: i32 = 10061;
+        pub(crate) const ETIMEDOUT: i32 = 10060;
+    }
+
+    // getsockopt called directly, with the level and name given at each call
+    // site. Nonzero means on: BSDs return the option's flag bit (SO_REUSEADDR
+    // reads back as 4 on FreeBSD), not 1.
+    #[cfg(unix)]
+    pub(crate) fn opt_on(s: &impl std::os::fd::AsRawFd, level: c_int, name: c_int) -> bool {
+        let mut v: c_int = 0;
+        let mut len = std::mem::size_of::<c_int>() as libc::socklen_t;
+        // SAFETY: getsockopt writes at most `len` bytes to the pointer, which is
+        // `v`, a c_int alive for the call, and updates `len`, also alive.
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), level, name, &mut v as *mut c_int as *mut _, &mut len) };
+        assert_eq!(r, 0, "getsockopt({level}, {name}): {}", io::Error::last_os_error());
+        v != 0
+    }
+
+    // As above. Winsock may write fewer bytes than asked (TCP_NODELAY has been
+    // read back as a one-byte BOOLEAN), so `v` starts at zero.
+    #[cfg(windows)]
+    pub(crate) fn opt_on(s: &impl std::os::windows::io::AsRawSocket, level: c_int, name: c_int) -> bool {
+        let mut v: c_int = 0;
+        let mut len = std::mem::size_of::<c_int>() as c_int;
+        // SAFETY: getsockopt writes at most `len` bytes to the pointer, which is
+        // `v`, a c_int alive for the call, and updates `len`, also alive.
+        let r = unsafe {
+            sys::getsockopt(s.as_raw_socket() as usize, level, name, &mut v as *mut c_int as *mut _, &mut len)
+        };
+        assert_eq!(r, 0, "getsockopt({level}, {name}): {}", io::Error::last_os_error());
+        v != 0
+    }
+
+    // setsockopt called directly, for a test to put a socket in the state the
+    // code under test must change.
+    #[cfg(unix)]
+    fn set_opt(s: &impl std::os::fd::AsRawFd, level: c_int, name: c_int, value: c_int) {
+        // SAFETY: setsockopt reads `len` bytes from `value`, alive for the call.
+        let r = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                level,
+                name,
+                &value as *const c_int as *const _,
+                std::mem::size_of::<c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0, "setsockopt({level}, {name}): {}", io::Error::last_os_error());
+    }
+
+    #[cfg(windows)]
+    fn set_opt(s: &impl std::os::windows::io::AsRawSocket, level: c_int, name: c_int, value: c_int) {
+        // SAFETY: setsockopt reads `len` bytes from `value`, alive for the call.
+        let r = unsafe {
+            sys::setsockopt(
+                s.as_raw_socket() as usize,
+                level,
+                name,
+                &value as *const c_int as *const _,
+                std::mem::size_of::<c_int>() as c_int,
+            )
+        };
+        assert_eq!(r, 0, "setsockopt({level}, {name}): {}", io::Error::last_os_error());
+    }
+
+    fn os_err(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    // A real listener on IPv4 loopback, standing in for whatever the seam's bind
+    // "succeeded" with; the tests below assert which addresses were asked for.
+    fn any_listener() -> io::Result<TcpListener> {
+        TcpListener::bind("127.0.0.1:0")
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (c, s)
+    }
+
+    // Whether this host has IPv6, asked of the kernel directly rather than of the
+    // code under test: an IPv6 socket bound to ::1. Without IPv6 the error must be
+    // one §3.1 names, or the probe itself is broken and the test says so instead
+    // of quietly taking the no-IPv6 branch.
+    fn host_has_ipv6() -> bool {
+        match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(_) => true,
+            Err(e) => {
+                assert!(host_lacks_ipv6(&e), "IPv6 probe failed for a reason that is not 'no IPv6': {e}");
+                false
+            }
+        }
+    }
+
+    // The default listener. With IPv6: `::`, IPV6_V6ONLY read back as 0 (FreeBSD's
+    // default is 1, so this fails there unless it is cleared), SO_REUSEADDR read
+    // back as 1, and one socket takes both families (the second oracle for
+    // v6only). Without IPv6 (this FreeBSD jail: socket(AF_INET6) is
+    // EPROTONOSUPPORT) the real fallback runs: 0.0.0.0, still SO_REUSEADDR, still
+    // answering IPv4. Each branch proves only its own half; the reaper guest has
+    // IPv6 and carries the first.
+    #[test]
+    fn default_listener_is_dual_stack_with_reuseaddr() {
+        let l = listen(None, 0).unwrap();
+        let addr = l.local_addr().unwrap();
+        assert!(opt_on(&l, k::SOL_SOCKET, k::SO_REUSEADDR), "SO_REUSEADDR is off on the default listener");
+        if host_has_ipv6() {
+            assert_eq!(addr.ip(), IpAddr::V6(Ipv6Addr::UNSPECIFIED), "default did not bind ::");
+            assert!(!opt_on(&l, k::IPPROTO_IPV6, k::IPV6_V6ONLY), "IPV6_V6ONLY is set on the default listener");
+            TcpStream::connect(("::1", addr.port())).expect("IPv6 peer refused by the default listener");
+        } else {
+            assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED), "no-IPv6 fallback did not bind 0.0.0.0");
+        }
+        TcpStream::connect(("127.0.0.1", addr.port())).expect("IPv4 peer refused by the default listener");
+    }
+
+    // An explicit IPv4 host binds exactly that, and (with IPv6, where the refusal
+    // means something) an IPv6 dial to the port is refused.
+    #[test]
+    fn explicit_ipv4_host_binds_ipv4_only() {
+        let l = listen(Some("127.0.0.1"), 0).unwrap();
+        let addr = l.local_addr().unwrap();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(opt_on(&l, k::SOL_SOCKET, k::SO_REUSEADDR), "SO_REUSEADDR is off on an explicit listener");
+        if host_has_ipv6() {
+            let e = TcpStream::connect(("::1", addr.port())).expect_err("an IPv4-only listener took an IPv6 peer");
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e}");
+        }
+    }
+
+    // An explicit IPv6 host on a host without IPv6 fails the start for real; it
+    // does not fall back. (With IPv6 it simply binds, which the node-level kill
+    // test in tests/socket_test.rs uses.)
+    #[test]
+    fn explicit_ipv6_host_without_ipv6_fails_rather_than_falls_back() {
+        let r = listen(Some("::1"), 0);
+        if host_has_ipv6() {
+            assert_eq!(r.unwrap().local_addr().unwrap().ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        } else {
+            let e = r.expect_err("explicit ::1 started on a host without IPv6");
+            assert!(host_lacks_ipv6(&e), "{e}");
+        }
+    }
+
+    // Unset host, `::` fails for want of IPv6: the node binds 0.0.0.0, and only
+    // for the three errors §3.1 names.
+    #[test]
+    fn unset_host_falls_back_to_ipv4_only_without_ipv6() {
+        for code in [k::EAFNOSUPPORT, k::EADDRNOTAVAIL, k::EPROTONOSUPPORT] {
+            let asked = RefCell::new(Vec::new());
+            let r = listen_with(None, 7000, |a| {
+                asked.borrow_mut().push(a);
+                if a.is_ipv6() {
+                    Err(os_err(code))
+                } else {
+                    any_listener()
+                }
+            });
+            assert!(r.is_ok(), "errno {code}: no fallback: {r:?}");
+            assert_eq!(
+                *asked.borrow(),
+                vec!["[::]:7000".parse::<SocketAddr>().unwrap(), "0.0.0.0:7000".parse().unwrap()],
+                "errno {code}"
+            );
+        }
+    }
+
+    // Any other failure binding `::` is the start failing, not a cue to bind a
+    // different address.
+    #[test]
+    fn unset_host_does_not_fall_back_on_other_errors() {
+        for code in [k::EADDRINUSE, k::EACCES] {
+            let asked = Cell::new(0);
+            let r = listen_with(None, 7000, |_| {
+                asked.set(asked.get() + 1);
+                Err(os_err(code))
+            });
+            assert_eq!(r.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(asked.get(), 1, "errno {code}: tried a second address");
+        }
+    }
+
+    // An address the caller set never falls back, even for the no-IPv6 errors.
+    #[test]
+    fn explicit_host_never_falls_back() {
+        for code in [k::EAFNOSUPPORT, k::EADDRNOTAVAIL, k::EPROTONOSUPPORT] {
+            let asked = RefCell::new(Vec::new());
+            let r = listen_with(Some("::"), 7000, |a| {
+                asked.borrow_mut().push(a);
+                Err(os_err(code))
+            });
+            assert_eq!(r.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(*asked.borrow(), vec!["[::]:7000".parse::<SocketAddr>().unwrap()], "errno {code}");
+        }
+    }
+
+    // Both options are set, not inherited: the socket starts with the opposite of
+    // each so leaving either call out shows.
+    #[test]
+    fn tune_sets_nodelay_and_clears_keepalive() {
+        let (c, _s) = pair();
+        c.set_nodelay(false).unwrap();
+        set_opt(&c, k::SOL_SOCKET, k::SO_KEEPALIVE, 1);
+        assert!(!opt_on(&c, k::IPPROTO_TCP, k::TCP_NODELAY) && opt_on(&c, k::SOL_SOCKET, k::SO_KEEPALIVE));
+        tune(&c).unwrap();
+        assert!(opt_on(&c, k::IPPROTO_TCP, k::TCP_NODELAY), "TCP_NODELAY is off after tune");
+        assert!(!opt_on(&c, k::SOL_SOCKET, k::SO_KEEPALIVE), "SO_KEEPALIVE is on after tune");
+    }
+
+    // A fake clock the fake connector advances, so the budgets are exact.
+    struct Clock {
+        t0: Instant,
+        elapsed: Cell<Duration>,
+    }
+    impl Clock {
+        fn new() -> Clock {
+            Clock { t0: Instant::now(), elapsed: Cell::new(Duration::ZERO) }
+        }
+        fn now(&self) -> Instant {
+            self.t0 + self.elapsed.get()
+        }
+        fn spend(&self, d: Duration) {
+            self.elapsed.set(self.elapsed.get() + d);
+        }
+    }
+
+    fn addrs() -> Vec<SocketAddr> {
+        vec!["[2001:db8::1]:1".parse().unwrap(), "192.0.2.1:1".parse().unwrap(), "192.0.2.2:1".parse().unwrap()]
+    }
+
+    // In resolver order, one at a time, stopping at the first that connects; the
+    // first attempt may use the whole budget (not a share), the next whatever the
+    // first left.
+    #[test]
+    fn dial_is_sequential_under_one_deadline() {
+        let clock = Clock::new();
+        let calls = RefCell::new(Vec::new());
+        let (stream, _peer) = pair();
+        let mut stream = Some(stream);
+        let r = dial_with(
+            &addrs(),
+            DIAL_BUDGET,
+            || clock.now(),
+            |a, budget| {
+                calls.borrow_mut().push((*a, budget));
+                clock.spend(Duration::from_secs(2));
+                if calls.borrow().len() == 1 {
+                    Err(os_err(k::ECONNREFUSED))
+                } else {
+                    Ok(stream.take().unwrap())
+                }
+            },
+        );
+        assert!(r.is_ok(), "{r:?}");
+        let a = addrs();
+        assert_eq!(*calls.borrow(), vec![(a[0], Duration::from_secs(5)), (a[1], Duration::from_secs(3))]);
+    }
+
+    // Once the deadline is spent no further address is tried, and the error says
+    // it timed out.
+    #[test]
+    fn dial_stops_when_the_deadline_is_spent() {
+        let clock = Clock::new();
+        let calls = Cell::new(0);
+        let r = dial_with(
+            &addrs(),
+            DIAL_BUDGET,
+            || clock.now(),
+            |_, budget| {
+                calls.set(calls.get() + 1);
+                clock.spend(budget);
+                Err(os_err(k::ETIMEDOUT))
+            },
+        );
+        assert_eq!(calls.get(), 1, "an address was tried after the deadline");
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    // Every address refused inside the budget: each was tried, and the caller
+    // gets the last real error rather than a made-up one.
+    #[test]
+    fn dial_reports_the_last_error_when_every_address_fails() {
+        let clock = Clock::new();
+        let calls = Cell::new(0);
+        let r = dial_with(
+            &addrs(),
+            DIAL_BUDGET,
+            || clock.now(),
+            |_, _| {
+                calls.set(calls.get() + 1);
+                clock.spend(Duration::from_millis(10));
+                Err(os_err(k::ECONNREFUSED))
+            },
+        );
+        assert_eq!(calls.get(), 3);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(k::ECONNREFUSED));
+    }
+
+    // A real dial comes back tuned.
+    #[test]
+    fn dial_returns_a_tuned_stream() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = dial("127.0.0.1", l.local_addr().unwrap().port()).unwrap();
+        assert!(opt_on(&s, k::IPPROTO_TCP, k::TCP_NODELAY), "dialed socket has TCP_NODELAY off");
+        assert!(!opt_on(&s, k::SOL_SOCKET, k::SO_KEEPALIVE), "dialed socket has SO_KEEPALIVE on");
+    }
+
+    #[test]
+    fn wake_addr_reaches_the_bound_address() {
+        let w = |s: &str| wake_addr(s.parse().unwrap()).to_string();
+        assert_eq!(w("[::]:9"), "127.0.0.1:9");
+        assert_eq!(w("0.0.0.0:9"), "127.0.0.1:9");
+        assert_eq!(w("[::1]:9"), "[::1]:9");
+        assert_eq!(w("10.0.0.5:9"), "10.0.0.5:9");
+    }
+}
