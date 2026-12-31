@@ -39,6 +39,7 @@ final class Node
 
     public function __construct(private array $cfg)
     {
+        self::requireSockets();
         $this->table = new RoutingTable($cfg['label']);
         $this->dedup = new Dedup(4096);
         $this->reassembler = new Reassembler();
@@ -113,15 +114,17 @@ final class Node
     private const LISTEN_BACKLOG = 65535;
     private const DIAL_TIMEOUT_S = 5.0;
 
-    // errno values meaning "this host has no IPv6" when binding `::`
-    // (EAFNOSUPPORT, EADDRNOTAVAIL, EPROTONOSUPPORT, spec/protocol.md 3.1). PHP
-    // without ext/sockets exposes no errno constants, so they are spelled per OS
-    // family.
-    private const NO_IPV6_ERRNO = [
-        'Linux' => [97, 99, 93],
-        'BSD' => [47, 49, 43],
-        'Darwin' => [47, 49, 43],
-    ];
+    // ext/sockets is required (issue #19). PHP's stream layer can set neither
+    // SO_REUSEADDR before bind nor SO_KEEPALIVE, cannot read any option back, and
+    // cannot bound a name lookup (issue #16); ext/sockets does all three. A node
+    // refuses to start or dial without it rather than fall back to whatever PHP's
+    // and the kernel's defaults happen to be.
+    private static function requireSockets(): void
+    {
+        if (!extension_loaded('sockets')) {
+            throw new \RuntimeException('BoneMesh requires the PHP sockets extension (ext-sockets): FreeBSD pkg install php85-sockets, official images docker-php-ext-install sockets');
+        }
+    }
 
     // The listen decision, with the bind itself behind $bind (host, port) ->
     // [resource|false, errno, errstr] so the fallback rule is testable without a
@@ -131,7 +134,7 @@ final class Node
     {
         $tried = $host ?? '::';
         [$sock, $errno, $errstr] = $bind($tried, $port);
-        if ($sock === false && $host === null && self::lacksIpv6((int) $errno, (string) $errstr)) {
+        if ($sock === false && $host === null && self::lacksIpv6((int) $errno)) {
             $tried = '0.0.0.0';
             [$sock, $errno, $errstr] = $bind($tried, $port);
         }
@@ -141,45 +144,65 @@ final class Node
         return $sock;
     }
 
-    // Whether a failed bind of `::` means the host has no IPv6. Three shapes reach
-    // here. A kernel that can make an IPv6 socket but has no usable address fails
-    // the bind with EADDRNOTAVAIL (or EAFNOSUPPORT). A kernel that cannot make an
-    // IPv6 socket at all never gets that far: PHP's resolver probes
-    // socket(AF_INET6) once, and when it fails resolves IPv4 only, so the literal
-    // `::` fails to resolve and the error arrives with errno 0 and PHP's own
-    // "getaddrinfo for :: failed" text (main/network.c). And a PHP built without
-    // IPv6 support (HAVE_IPV6 undefined) cannot read a bracketed address at all:
-    // its parser splits "[::]:port" at the first colon (main/streams/xp_socket.c)
-    // and the host it fails to resolve is "[" -- seen on the FreeBSD CI runner.
-    // A numeric `::` cannot otherwise fail to resolve, so those two texts name
-    // exactly the missing-IPv6 case, and any other resolution failure does not.
-    private static function lacksIpv6(int $errno, string $errstr): bool
+    // Whether a failed bind of `::` means the host has no IPv6: EAFNOSUPPORT,
+    // EADDRNOTAVAIL or EPROTONOSUPPORT (a FreeBSD jail without ip6 returns the
+    // last from socket(AF_INET6)), and no other errno.
+    private static function lacksIpv6(int $errno): bool
     {
-        if ($errno === 0) {
-            return str_contains($errstr, 'getaddrinfo for :: failed')
-                || str_contains($errstr, 'getaddrinfo for [ failed');
-        }
-        return in_array($errno, self::NO_IPV6_ERRNO[PHP_OS_FAMILY] ?? [], true);
+        return in_array($errno, [SOCKET_EAFNOSUPPORT, SOCKET_EADDRNOTAVAIL, SOCKET_EPROTONOSUPPORT], true);
     }
 
-    // Binds and listens with §3.1's options. ipv6_v6only is cleared for every
-    // host: PHP applies it only to an IPv6 socket, so it is inert on an IPv4 one.
-    // tcp_nodelay on the listening context is what PHP's accept reads to set
-    // TCP_NODELAY on each accepted socket (main/streams/xp_socket.c). SO_REUSEADDR
-    // has no context option because PHP sets it on every stream bind, before the
-    // bind, unconditionally (main/network.c) -- which is what §3.1 requires.
-    // SO_KEEPALIVE is left at the kernel's default, off, because PHP's stream
-    // layer offers no way to set it; clearing it explicitly would need
-    // ext/sockets (socket_import_stream + socket_set_option).
-    private static function bindListener(string $host, int $port): array
+    // Binds and listens with every §3.1 option set by the node itself, through
+    // ext/sockets, before the bind: SO_REUSEADDR on, IPV6_V6ONLY off on an IPv6
+    // socket, the backlog. The listener is then handed to the stream layer, which
+    // accepts and reads it as before. A host containing ':' is IPv6; any other
+    // is IPv4 (socket_bind resolves a name for the socket's family).
+    //
+    // $hasV6 is whether this PHP can make an IPv6 socket at all: one built
+    // without IPv6 support defines no AF_INET6 (the FreeBSD CI runner's), which
+    // reads as EAFNOSUPPORT so an unset host falls back to 0.0.0.0.
+    private static function bindListener(string $host, int $port, ?bool $hasV6 = null): array
     {
-        $ctx = stream_context_create(['socket' => [
-            'ipv6_v6only' => false,
-            'backlog' => self::LISTEN_BACKLOG,
-            'tcp_nodelay' => true,
-        ]]);
-        $sock = @stream_socket_server(self::tcpAddress($host, $port), $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
-        return [$sock, $errno, $errstr];
+        self::requireSockets();
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $host = substr($host, 1, -1);
+        }
+        $v6 = str_contains($host, ':');
+        if ($v6 && !($hasV6 ?? defined('AF_INET6'))) {
+            return [false, SOCKET_EAFNOSUPPORT, 'this PHP was built without IPv6 support'];
+        }
+        $s = @socket_create($v6 ? constant('AF_INET6') : AF_INET, SOCK_STREAM, SOL_TCP);
+        if ($s === false) {
+            $e = socket_last_error();
+            return [false, $e, socket_strerror($e)];
+        }
+        $ok = @socket_set_option($s, SOL_SOCKET, SO_REUSEADDR, 1)
+            && (!$v6 || @socket_set_option($s, IPPROTO_IPV6, IPV6_V6ONLY, 0))
+            && @socket_bind($s, $host, $port)
+            && @socket_listen($s, self::LISTEN_BACKLOG);
+        if (!$ok) {
+            $e = socket_last_error($s);
+            socket_close($s);
+            return [false, $e, socket_strerror($e)];
+        }
+        return [socket_export_stream($s), 0, ''];
+    }
+
+    // An accepted or dialed socket: TCP_NODELAY on and SO_KEEPALIVE off (§3.1).
+    // SO_REUSEADDR is a listener option, set before its bind, as in every other
+    // port.
+    /** @param resource $sock */
+    private static function setConnOptions($sock): void
+    {
+        $s = @socket_import_stream($sock);
+        if ($s === false) {
+            throw new \RuntimeException('socket_import_stream failed: ' . socket_strerror(socket_last_error()));
+        }
+        foreach ([[SOL_TCP, TCP_NODELAY, 1, 'TCP_NODELAY'], [SOL_SOCKET, SO_KEEPALIVE, 0, 'SO_KEEPALIVE']] as [$level, $opt, $value, $name]) {
+            if (!@socket_set_option($s, $level, $opt, $value)) {
+                throw new \RuntimeException("setting $name failed: " . socket_strerror(socket_last_error($s)));
+            }
+        }
     }
 
     // tcp://host:port, with an IPv6 literal bracketed (given bare or already in
@@ -195,20 +218,124 @@ final class Node
         return "tcp://$host:$port";
     }
 
-    // Dials a peer (§3.1). PHP's connect already follows the dial rule: it
-    // resolves the host, tries each address in the resolver's order one at a time,
-    // and gives each attempt what remains of the one timeout rather than a fresh
-    // one (main/network.c, php_network_connect_socket_to_host). The resolve itself
-    // runs before that clock starts and PHP offers no way to bound it.
+    // Dials a peer (§3.1): resolve, then try each address in the resolver's
+    // order, one at a time, all under ONE 5 s deadline that covers the lookup
+    // too (issue #16). Each attempt gets what remains of it.
+    //
+    // $connect (address, port, seconds) -> [resource|false, errno, errstr] is the
+    // connect itself and $resolver the lookup's command, both seams, so a test can
+    // hand dial a socket whose options it chose, record the order it tries
+    // addresses in, or give it a lookup that never answers.
     /** @return resource */
-    private static function dial(string $host, int $port)
+    private static function dial(string $host, int $port, ?callable $connect = null, ?array $resolver = null)
     {
-        $ctx = stream_context_create(['socket' => ['tcp_nodelay' => true]]);
-        $sock = @stream_socket_client(self::tcpAddress($host, $port), $errno, $errstr, self::DIAL_TIMEOUT_S, STREAM_CLIENT_CONNECT, $ctx);
-        if ($sock === false) {
-            throw new \RuntimeException("connect failed: $errstr ($errno)");
+        self::requireSockets();
+        $deadline = microtime(true) + self::DIAL_TIMEOUT_S;
+        $tried = [];
+        foreach (self::resolve($host, $deadline, $resolver) as $addr) {
+            $left = $deadline - microtime(true);
+            if ($left <= 0) {
+                $tried[] = "$addr: the 5 s dial deadline passed";
+                break;
+            }
+            [$sock, $errno, $errstr] = ($connect ?? [self::class, 'connectStream'])($addr, $port, $left);
+            if ($sock === false) {
+                $tried[] = "$addr: $errstr ($errno)";
+                continue;
+            }
+            try {
+                self::setConnOptions($sock);
+            } catch (\Throwable $e) {
+                fclose($sock);
+                throw $e;
+            }
+            return $sock;
         }
-        return $sock;
+        throw new \RuntimeException("connect failed to $host port $port: " . implode('; ', $tried));
+    }
+
+    private static function connectStream(string $addr, int $port, float $seconds): array
+    {
+        $sock = @stream_socket_client(self::tcpAddress($addr, $port), $errno, $errstr, $seconds, STREAM_CLIENT_CONNECT);
+        return [$sock, $errno, $errstr];
+    }
+
+    // The lookup a child runs: getaddrinfo through ext/sockets, one address per
+    // line, in the order getaddrinfo returned them.
+    private const RESOLVER = <<<'PHP'
+        $r = @socket_addrinfo_lookup($argv[1], null, ['ai_socktype' => SOCK_STREAM]);
+        if (!is_array($r) || $r === []) { fwrite(STDERR, "cannot resolve {$argv[1]}\n"); exit(1); }
+        foreach ($r as $ai) { $a = socket_addrinfo_explain($ai)['ai_addr']; echo $a['sin6_addr'] ?? $a['sin_addr'], "\n"; }
+        PHP;
+
+    // A host's addresses, in getaddrinfo's order, or a failure by $deadline.
+    // getaddrinfo blocks and PHP cannot interrupt it, so the lookup runs in a
+    // child process that is killed at the deadline. A literal address is used as
+    // given and never reaches a resolver (D29).
+    /** @return list<string> */
+    private static function resolve(string $host, float $deadline, ?array $resolver = null): array
+    {
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $host = substr($host, 1, -1);
+        }
+        if (@inet_pton($host) !== false) {
+            return [$host];
+        }
+        $cmd = $resolver ?? [PHP_BINARY, '-r', self::RESOLVER, '--', $host];
+        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        if (!is_resource($proc)) {
+            throw new \RuntimeException("connect failed to $host: the resolver could not be started");
+        }
+        fclose($pipes[0]);
+        $open = [1 => $pipes[1], 2 => $pipes[2]];
+        $got = [1 => '', 2 => ''];
+        foreach ($open as $p) {
+            stream_set_blocking($p, false);
+        }
+        $kill = function (string $why) use ($proc, &$open, $host): never {
+            proc_terminate($proc, 9);
+            foreach ($open as $p) {
+                fclose($p);
+            }
+            proc_close($proc);
+            throw new \RuntimeException("connect failed to $host: $why");
+        };
+        // Until the child closes both pipes and exits. stream_select waits on
+        // the pipes where the OS allows it; on Windows it refuses pipes, so the
+        // short timeout makes the loop a poll there.
+        while (true) {
+            $left = $deadline - microtime(true);
+            if ($left <= 0) {
+                $kill('resolving it took longer than the 5 s dial deadline');
+            }
+            if ($open !== []) {
+                $r = array_values($open);
+                $w = $e = null;
+                $wait = min($left, 0.05);
+                @stream_select($r, $w, $e, 0, (int) ($wait * 1e6));
+                foreach ($open as $i => $p) {
+                    $chunk = fread($p, 8192);
+                    if ($chunk !== false && $chunk !== '') {
+                        $got[$i] .= $chunk;
+                    } elseif (feof($p)) {
+                        fclose($p);
+                        unset($open[$i]);
+                    }
+                }
+                continue;
+            }
+            $st = proc_get_status($proc);
+            if (!$st['running']) {
+                proc_close($proc);
+                break;
+            }
+            usleep((int) (min($left, 0.01) * 1e6));
+        }
+        $addrs = array_values(array_filter(array_map('trim', explode("\n", $got[1])), fn ($a) => @inet_pton($a) !== false));
+        if ($st['exitcode'] !== 0 || $addrs === []) {
+            throw new \RuntimeException("connect failed to $host: " . (trim($got[2]) !== '' ? trim($got[2]) : 'the lookup returned no address'));
+        }
+        return $addrs;
     }
 
     public function port(): int
@@ -846,6 +973,14 @@ final class Node
     {
         $sock = @stream_socket_accept($this->server, 0);
         if ($sock === false) {
+            return;
+        }
+        try {
+            self::setConnOptions($sock);
+        } catch (\RuntimeException $e) {
+            // A socket whose options cannot be set is not taken: closed before
+            // any handshake, as a refused connection.
+            fclose($sock);
             return;
         }
         stream_set_blocking($sock, false);

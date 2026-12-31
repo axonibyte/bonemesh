@@ -99,6 +99,13 @@ case "$impl" in
     corpus_checks js
     ;;
   php)
+    # The port requires ext/sockets (issue #19), and a node refuses to start
+    # without it; checked here first so a host missing it fails by name rather
+    # than as a hundred failed tests.
+    if ! php -r 'exit(extension_loaded("sockets") ? 0 : 1);'; then
+      echo "test-impl[php]: FAIL ext/sockets is not loaded (FreeBSD: pkg install php85-sockets; Debian image: docker-php-ext-install sockets)" >&2
+      exit 1
+    fi
     log "php tests/run.php"
     (cd php && php tests/run.php)
     corpus_checks php

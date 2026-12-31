@@ -1,0 +1,16 @@
+{
+    "name": "axonibyte/bonemesh",
+    "description": "BoneMesh v3 mesh node — PHP implementation",
+    "type": "library",
+    "require": {
+        "php": ">=8.5",
+        "ext-openssl": "*",
+        "ext-sockets": "*",
+        "ext-sodium": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "Bonemesh\\": "src/"
+        }
+    }
+}

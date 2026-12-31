@@ -6,9 +6,21 @@ with the Java, Go, Rust, JS, and Elixir implementations. Symmetric crypto
 extension; the post-quantum primitives (ML-KEM-768, ML-DSA-65/87) come from
 **OpenSSL 3.5**, so the `openssl` extension must be linked against OpenSSL ≥ 3.5.
 
-Requires PHP with the `sodium` and `openssl` (≥ 3.5) extensions; the interop
-toolchain is `php:8.5-cli` (Debian trixie, which ships OpenSSL 3.5). Sources are
-autoloaded (`src/autoload.php`); there is no build step.
+Requires PHP 8.5 with the `sodium`, `openssl` (≥ 3.5) and `sockets`
+extensions, as `composer.json` declares; the interop toolchain is `php:8.5-cli`
+(Debian trixie, which ships OpenSSL 3.5). Sources are autoloaded
+(`src/autoload.php`, or Composer's PSR-4 autoloader); there is no build step.
+
+`sockets` is required, and a node refuses to start without it (issue #19). PHP's
+stream layer cannot set the socket options protocol §3.1 fixes, read any of them
+back, or bound a name lookup; `sockets` does all three. With it the node binds
+its listener itself, with `SO_REUSEADDR` on and `IPV6_V6ONLY` off before the
+bind and the 65535 backlog, sets `TCP_NODELAY` on and `SO_KEEPALIVE` off on every
+accepted and dialed socket, and resolves a dialed name in a child process
+(`socket_addrinfo_lookup`, getaddrinfo's order) that is killed when the 5 s dial
+deadline passes, so a hung resolver cannot hold a dial past it (issue #16). A
+literal address is never looked up. Install it with `pkg install php85-sockets`
+(FreeBSD) or `docker-php-ext-install sockets` (the official images).
 
 ## Test
 
@@ -19,7 +31,7 @@ php tests/run.php
 
 `tests/run.php` runs every `tests/*.test.php` file and exits non-zero on any
 failure — this is what the `bonemesh-php` reaper tenant (`php/.reaper.toml`)
-runs.
+runs, with `sockets` loaded.
 
 ## Interop
 

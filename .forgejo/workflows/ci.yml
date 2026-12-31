@@ -97,6 +97,9 @@ jobs:
             if [ -n "$p" ]; then echo "$t: $p"; else echo "$t: ABSENT"; fi
           done
           timeout 30 php -r 'echo "php sodium: ", extension_loaded("sodium") ? "loaded" : "MISSING", "\n";'
+          # ext/sockets (php85-sockets) is required by the PHP port (issue #19):
+          # without it a node refuses to start and ci/test-impl.sh php fails.
+          timeout 30 php -r 'echo "php sockets: ", extension_loaded("sockets") ? "loaded" : "MISSING", "\n";'
 
       - name: fetch the tree with git, not a JS action
         run: |

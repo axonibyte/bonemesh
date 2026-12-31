@@ -1,23 +1,17 @@
 <?php
 // Socket behavior every implementation shares (protocol.md §3.1), against real
-// sockets where PHP lets a test observe the result, and through the listen seam
-// where it does not.
+// sockets, with every option read back from the kernel through ext/sockets,
+// which the port requires (issue #19), and through the listen, connect and
+// resolver seams where a real host cannot show the case.
 //
 // What this file does NOT prove, and why:
-//   - Kernel option values. PHP reads socket options back only through
-//     ext/sockets (socket_import_stream + socket_get_option), which is absent
-//     here, on the FreeBSD CI runner and in the php:8.5-cli reaper image. The
-//     "asks the engine" tests below read the options attached to the real
-//     stream, which are what PHP's bind/accept/connect consult to call
-//     setsockopt (main/streams/xp_socket.c, main/network.c); they prove the
-//     node asks, not that the kernel holds the value. The dual-stack test is the
-//     behavioral check for IPV6_V6ONLY, on a host with IPv6.
-//   - SO_REUSEADDR and SO_KEEPALIVE. PHP sets SO_REUSEADDR on every stream bind
-//     unconditionally and offers no option for SO_KEEPALIVE (left at the
-//     kernel's default, off); there is no node code for a test to break.
 //   - The listen backlog cannot be read back at all; the interop tier owns it.
-//   - The dial rule (resolver order, one at a time, one 5 s deadline) is
-//     PHP's own connect loop, with no userland hook to observe or replace.
+//   - That SO_REUSEADDR went on BEFORE the bind, other than by construction:
+//     the node sets it on a socket it has not bound yet, and the readback shows
+//     it set, which PHP's stream layer is no longer there to do.
+//   - The dial deadline against a real DNS server that never answers; the
+//     seam's resolver that never answers stands in for it here, and interop
+//     tier 15 owns the outside view (issue #16).
 use Bonemesh\Node;
 
 // Calls a private static method of Node.
@@ -43,6 +37,25 @@ function sk_port(string $name): int
     return (int) substr($name, strrpos($name, ':') + 1);
 }
 
+// The option as the kernel holds it, through ext/sockets and none of the node's
+// code. Nonzero means on: BSDs return the option's flag bit.
+function sk_opt($stream, int $opt, int $level = SOL_SOCKET): int
+{
+    $v = socket_get_option(socket_import_stream($stream), $level, $opt);
+    if ($v === false) {
+        throw new \Exception("getsockopt $opt failed");
+    }
+    return $v;
+}
+
+function sk_set($stream, int $opt, int $value): void
+{
+    if (!socket_set_option(socket_import_stream($stream), SOL_SOCKET, $opt, $value)) {
+        throw new \Exception("setsockopt $opt failed");
+    }
+    assertEq($value !== 0, sk_opt($stream, $opt) !== 0, "fixture: setsockopt $opt=$value did not take");
+}
+
 // The independent oracle for "this host has IPv6": a plain bind of [::1],
 // through none of the node's code.
 function sk_host_has_ipv6(): bool
@@ -59,7 +72,8 @@ function sk_host_has_ipv6(): bool
 }
 
 // errno for this OS, duplicated from the spec's names deliberately rather than
-// read from Node, so the classifier is checked against an independent table.
+// read from Node or ext/sockets, so the classifier is checked against an
+// independent table.
 function sk_errno(string $name): int
 {
     $t = [
@@ -83,14 +97,9 @@ function sk_binder(array $answers, array &$calls): callable
             [$errno, $errstr] = $answers[$host];
             return [false, $errno, $errstr];
         }
-        return [fopen('php://memory', 'r'), 0, ''];
+        return [stream_socket_server('tcp://127.0.0.1:0'), 0, ''];
     };
 }
-
-const SK_NO_V6_TEXT = 'php_network_getaddresses: getaddrinfo for :: failed: Name does not resolve';
-// The same host seen by a PHP built without IPv6 support, verbatim from the CI
-// runner: its parser cut "[::]:0" at the first colon and resolved "[".
-const SK_NO_V6_PARSER_TEXT = 'php_network_getaddresses: getaddrinfo for [ failed: Name does not resolve';
 
 test('socket: an unset listen host binds :: first, and only that when it works', function () {
     $calls = [];
@@ -99,11 +108,31 @@ test('socket: an unset listen host binds :: first, and only that when it works',
 });
 
 test('socket: an unset listen host falls back to 0.0.0.0 when the host has no IPv6', function () {
-    foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT], [0, SK_NO_V6_PARSER_TEXT]] as $why) {
+    foreach ([sk_errno('EAFNOSUPPORT'), sk_errno('EADDRNOTAVAIL'), sk_errno('EPROTONOSUPPORT')] as $errno) {
         $calls = [];
-        sk_static('listen', [null, 0, sk_binder(['::' => $why], $calls)]);
-        assertEq(['::', '0.0.0.0'], $calls, "after errno {$why[0]}");
+        sk_static('listen', [null, 0, sk_binder(['::' => [$errno, 'x']], $calls)]);
+        assertEq(['::', '0.0.0.0'], $calls, "after errno $errno");
     }
+});
+
+// A PHP built without IPv6 support (the FreeBSD CI runner's) defines no
+// AF_INET6; the real binder must then answer as a host without IPv6 does.
+test('socket: a PHP without IPv6 support binds 0.0.0.0 for an unset host', function () {
+    // Its own answer first: EAFNOSUPPORT, saying why, before any socket is
+    // made (a host without IPv6 would otherwise answer for it).
+    [$sock, $errno, $errstr] = sk_static('bindListener', ['::', 0, false]);
+    assertEq([false, sk_errno('EAFNOSUPPORT')], [$sock, $errno]);
+    assertTrue(str_contains($errstr, 'without IPv6 support'), $errstr);
+    $calls = [];
+    $bind = function (string $host, int $port) use (&$calls) {
+        $calls[] = $host;
+        return sk_static('bindListener', [$host, $port, false]);
+    };
+    $sock = sk_static('listen', [null, 0, $bind]);
+    assertEq(['::', '0.0.0.0'], $calls);
+    assertTrue(str_starts_with(stream_socket_get_name($sock, false), '0.0.0.0:'), 'not bound to 0.0.0.0');
+    fclose($sock);
+    assertThrows(fn () => sk_static('listen', ['::', 0, $bind]), 'an explicit :: fell back');
 });
 
 test('socket: an unset listen host does not fall back on any other bind error', function () {
@@ -117,11 +146,11 @@ test('socket: an unset listen host does not fall back on any other bind error', 
 
 test('socket: an explicit listen host never falls back', function () {
     foreach (['::', '127.0.0.1', '::1'] as $host) {
-        foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT], [0, SK_NO_V6_PARSER_TEXT]] as $why) {
+        foreach ([sk_errno('EAFNOSUPPORT'), sk_errno('EADDRNOTAVAIL'), sk_errno('EPROTONOSUPPORT')] as $errno) {
             $calls = [];
-            $bind = sk_binder([$host => $why], $calls);
+            $bind = sk_binder([$host => [$errno, 'x']], $calls);
             assertThrows(fn () => sk_static('listen', [$host, 0, $bind]), "$host should fail");
-            assertEq([$host], $calls, "explicit $host, errno {$why[0]}");
+            assertEq([$host], $calls, "explicit $host, errno $errno");
         }
     }
 });
@@ -197,49 +226,112 @@ test('socket: an explicit listen host that cannot be bound fails the start', fun
     }
 });
 
-test('socket: the listening socket asks the engine for V6ONLY off, backlog 65535 and NODELAY on accepts', function () {
+test('socket: a started listener holds SO_REUSEADDR on, and IPV6_V6ONLY off when it is IPv6', function () {
     foreach ([null, '127.0.0.1'] as $host) {
         $node = Node::start(sk_cfg($host === null ? [] : ['listenHost' => $host]), 0);
-        $opts = stream_context_get_options(sk_server($node))['socket'] ?? [];
-        $node->kill();
-        assertTrue(array_key_exists('ipv6_v6only', $opts) && $opts['ipv6_v6only'] === false, 'ipv6_v6only not cleared for ' . var_export($host, true));
-        assertEq(65535, $opts['backlog'] ?? null, 'backlog');
-        assertEq(true, $opts['tcp_nodelay'] ?? null, 'tcp_nodelay');
+        try {
+            $srv = sk_server($node);
+            $what = var_export($host, true);
+            assertTrue(sk_opt($srv, SO_REUSEADDR) !== 0, "SO_REUSEADDR off on listener $what");
+            if (str_starts_with(stream_socket_get_name($srv, false), '[')) {
+                assertEq(0, sk_opt($srv, IPV6_V6ONLY, IPPROTO_IPV6), "IPV6_V6ONLY on on listener $what");
+            }
+        } finally {
+            $node->kill();
+        }
     }
 });
 
-test('socket: an accepted socket carries tcp_nodelay into the engine', function () {
+// The node's own bind, with nothing of PHP's stream layer in it: the readback
+// is the node's setsockopt or nothing, since the kernel default is off.
+test('socket: the listener the node binds has SO_REUSEADDR from the node itself', function () {
+    [$sock, $errno, $errstr] = sk_static('bindListener', ['127.0.0.1', 0]);
+    assertTrue($sock !== false, "bind failed: $errstr ($errno)");
+    assertTrue(sk_opt($sock, SO_REUSEADDR) !== 0, 'SO_REUSEADDR off');
+    // Control: a socket made the same way without the set reads off.
+    $plain = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+    assertEq(0, socket_get_option($plain, SOL_SOCKET, SO_REUSEADDR), 'fixture: this kernel defaults SO_REUSEADDR on');
+    socket_close($plain);
+    fclose($sock);
+});
+
+function sk_accept_one($node, ReflectionClass $ref)
+{
+    $deadline = microtime(true) + 2.0;
+    while (feat_prop($node, $ref, 'conns') === [] && microtime(true) < $deadline) {
+        feat_invoke($node, $ref, 'accept', []);
+        usleep(10000);
+    }
+    $conns = feat_prop($node, $ref, 'conns');
+    assertEq(1, count($conns), 'accepted');
+    return array_values($conns)[0]['sock'];
+}
+
+// An accepted socket inherits SO_KEEPALIVE from its listener on Linux and the
+// BSDs, so turning it on at the listener makes the accept's own clear
+// observable.
+test('socket: an accepted socket has TCP_NODELAY on and SO_KEEPALIVE off, even when its listener has keepalive on', function () {
+    // Control: a plain accept from a listener with keepalive on shows the
+    // inheritance this test depends on.
+    $plain = stream_socket_server('tcp://127.0.0.1:0');
+    sk_set($plain, SO_KEEPALIVE, 1);
+    $pc = stream_socket_client('tcp://' . stream_socket_get_name($plain, false), $errno, $errstr, 2.0);
+    $pa = stream_socket_accept($plain, 2.0);
+    assertTrue(sk_opt($pa, SO_KEEPALIVE) !== 0, 'fixture: this kernel does not pass SO_KEEPALIVE to an accepted socket');
+    assertEq(0, sk_opt($pa, TCP_NODELAY, SOL_TCP), 'fixture: this kernel defaults TCP_NODELAY on');
+    fclose($pc);
+    fclose($pa);
+    fclose($plain);
+
     [$node, $ref] = [Node::start(sk_cfg(['listenHost' => '127.0.0.1']), 0), new ReflectionClass(Node::class)];
     try {
+        sk_set(sk_server($node), SO_KEEPALIVE, 1);
         $port = sk_port(stream_socket_get_name(sk_server($node), false));
         $c = stream_socket_client("tcp://127.0.0.1:$port", $errno, $errstr, 2.0);
-        $deadline = microtime(true) + 2.0;
-        while (feat_prop($node, $ref, 'conns') === [] && microtime(true) < $deadline) {
-            feat_invoke($node, $ref, 'accept', []);
-            usleep(10000);
-        }
-        $conns = feat_prop($node, $ref, 'conns');
-        assertEq(1, count($conns), 'accepted');
-        $sock = array_values($conns)[0]['sock'];
-        assertEq(true, stream_context_get_options($sock)['socket']['tcp_nodelay'] ?? null);
+        $a = sk_accept_one($node, $ref);
+        assertEq(0, sk_opt($a, SO_KEEPALIVE), 'SO_KEEPALIVE');
+        assertTrue(sk_opt($a, TCP_NODELAY, SOL_TCP) !== 0, 'TCP_NODELAY');
         fclose($c);
     } finally {
         $node->kill();
     }
 });
 
-test('socket: a dialed socket asks for tcp_nodelay', function () {
+test('socket: dial leaves TCP_NODELAY on and SO_KEEPALIVE off', function () {
     $srv = stream_socket_server('tcp://127.0.0.1:0');
     $port = sk_port(stream_socket_get_name($srv, false));
+    // Through the seam, with a socket that arrives with both the wrong way.
+    $connect = function (string $addr, int $p, float $seconds) {
+        $s = stream_socket_client("tcp://$addr:$p", $errno, $errstr, $seconds);
+        sk_set($s, SO_KEEPALIVE, 1);
+        return [$s, 0, ''];
+    };
+    $sock = sk_static('dial', ['127.0.0.1', $port, $connect]);
+    assertEq(0, sk_opt($sock, SO_KEEPALIVE), 'SO_KEEPALIVE through the seam');
+    assertTrue(sk_opt($sock, TCP_NODELAY, SOL_TCP) !== 0, 'TCP_NODELAY through the seam');
+    fclose($sock);
     $sock = sk_static('dial', ['127.0.0.1', $port]);
-    assertEq(true, stream_context_get_options($sock)['socket']['tcp_nodelay'] ?? null);
+    assertEq(0, sk_opt($sock, SO_KEEPALIVE), 'SO_KEEPALIVE through the real connect');
+    assertTrue(sk_opt($sock, TCP_NODELAY, SOL_TCP) !== 0, 'TCP_NODELAY through the real connect');
     fclose($sock);
     fclose($srv);
 });
 
-// The interop driver's --listen-host reaches the node on every subcommand that
-// starts a listener. An unbindable address must fail each of them, naming it; a
-// driver that dropped the flag would bind the default and carry on.
+// Without ext/sockets a node refuses to exist. Run in a child with no ini
+// files at all (-n), which drops every shared extension.
+test('socket: without ext/sockets a node refuses to start, naming the extension', function () {
+    $code = 'require ' . var_export(__DIR__ . '/../src/autoload.php', true) . ';'
+        . 'if (extension_loaded("sockets")) { echo "FIXTURE: sockets is compiled in"; exit(3); }'
+        . 'try { Bonemesh\Node::start(["label" => "x", "mesh" => "m", "rootPublic" => "", "cert" => [], "idPrivate" => ""], 0); echo "STARTED"; }'
+        . 'catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(); }';
+    $p = proc_open([PHP_BINARY, '-n', '-r', $code], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    $out = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($p);
+    assertTrue(str_starts_with($out, 'RuntimeException: BoneMesh requires the PHP sockets extension'), $out);
+});
+
 function sk_driver(array $args, float $timeout = 20.0): array
 {
     $dir = sys_get_temp_dir() . '/bm-sk-' . bin2hex(random_bytes(4));
@@ -274,4 +366,91 @@ test('socket: the interop driver passes --listen-host to listen, connect and mes
     // failures above are the flag's and not the fixture's.
     [$rc, $out] = sk_driver(['listen', '--port', '0', '--seconds', '0.2']);
     assertEq(0, $rc, "listen control: $out");
+});
+
+// SO_REUSEADDR and SO_KEEPALIVE, read back from the kernel (issue #19, §3.1).
+
+// The dial deadline covers the name lookup (issue #16, §3.1).
+
+// A connect seam that refuses every address and records what it was given.
+function sk_refuser(array &$tried): callable
+{
+    return function (string $addr, int $port, float $seconds) use (&$tried) {
+        $tried[] = [$addr, $seconds];
+        return [false, 61, 'refused by the seam'];
+    };
+}
+
+test('socket: a name lookup that never answers ends the dial at 5 s', function () {
+    $tried = [];
+    $hang = [PHP_BINARY, '-r', 'sleep(60);'];
+    $t0 = microtime(true);
+    $err = '';
+    try {
+        sk_static('dial', ['hang.invalid', 7001, sk_refuser($tried), $hang]);
+    } catch (\RuntimeException $e) {
+        $err = $e->getMessage();
+    }
+    $took = microtime(true) - $t0;
+    // The precondition first: no connect was attempted.
+    assertEq([], $tried, 'a connect was attempted after a lookup that never answered');
+    assertTrue(str_contains($err, '5 s dial deadline'), "the dial did not fail on the deadline: '$err'");
+    assertTrue($took >= 4.5 && $took <= 5.5, sprintf('the dial ended after %.2f s, not 5 s (+-10%%)', $took));
+});
+
+test('socket: a slow lookup leaves the connects only what remains of the 5 s', function () {
+    $tried = [];
+    $slow = [PHP_BINARY, '-r', 'sleep(1); echo "127.0.0.1\n::1\n";'];
+    // Made outside the arrow function, which would capture $tried by value.
+    $refuse = sk_refuser($tried);
+    assertThrows(fn () => sk_static('dial', ['slow.invalid', 7001, $refuse, $slow]));
+    assertEq(['127.0.0.1', '::1'], array_column($tried, 0), 'addresses tried');
+    // At least the 1 s the lookup slept is gone from the first connect's time.
+    assertTrue($tried[0][1] > 0 && $tried[0][1] <= 4.0, sprintf('the first connect was given %.2f s', $tried[0][1]));
+    assertTrue($tried[1][1] <= $tried[0][1], 'the second connect was given a fresh timeout');
+});
+
+test('socket: dial tries the addresses one at a time, in the order the lookup returned', function () {
+    $tried = [];
+    $lookup = [PHP_BINARY, '-r', 'echo "::1\n192.0.2.1\n127.0.0.1\n";'];
+    $err = '';
+    try {
+        sk_static('dial', ['many.invalid', 7001, sk_refuser($tried), $lookup]);
+    } catch (\RuntimeException $e) {
+        $err = $e->getMessage();
+    }
+    assertEq(['::1', '192.0.2.1', '127.0.0.1'], array_column($tried, 0));
+    assertTrue(str_contains($err, '192.0.2.1: refused by the seam'), $err);
+});
+
+// The child's answer against getaddrinfo itself, asked in this process: the
+// same addresses, in the same order. localhost answers with two addresses here,
+// in an order neither /etc/hosts nor a sort gives on every host.
+test('socket: the lookup returns getaddrinfo\'s addresses in getaddrinfo\'s order', function () {
+    $want = [];
+    foreach (socket_addrinfo_lookup('localhost', null, ['ai_socktype' => SOCK_STREAM]) as $ai) {
+        $a = socket_addrinfo_explain($ai)['ai_addr'];
+        $want[] = $a['sin6_addr'] ?? $a['sin_addr'];
+    }
+    fwrite(STDOUT, '  (getaddrinfo: localhost -> ' . implode(', ', $want) . ")\n");
+    assertEq($want, sk_static('resolve', ['localhost', microtime(true) + 5.0]));
+});
+
+test('socket: a literal address is dialed as given and never looked up (D29)', function () {
+    $never = ['/nonexistent/resolver'];
+    foreach (['127.0.0.1' => '127.0.0.1', '::1' => '::1', '[::1]' => '::1'] as $host => $addr) {
+        assertEq([$addr], sk_static('resolve', [$host, microtime(true) + 5.0, $never]), $host);
+    }
+});
+
+test('socket: a name that does not resolve fails the dial, saying so', function () {
+    $tried = [];
+    $err = '';
+    try {
+        sk_static('dial', ['no-such-host.invalid', 7001, sk_refuser($tried)]);
+    } catch (\RuntimeException $e) {
+        $err = $e->getMessage();
+    }
+    assertEq([], $tried);
+    assertTrue(str_contains($err, 'cannot resolve no-such-host.invalid'), $err);
 });
