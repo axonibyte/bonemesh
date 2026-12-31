@@ -382,6 +382,17 @@ def test_dial_tries_the_spec_order_of_the_resolvers_set():
     assert [a[0] for a in att.order] == want
 
 
+def test_an_ip_literal_is_dialed_with_its_full_sockaddr():
+    # On Windows, asyncio's proactor loop hands the tuple straight to ConnectEx,
+    # whose address parser reads every 2-tuple as IPv4: ("::1", port) failed with
+    # WinError 10022. The Windows run under Wine proves the dial itself (the
+    # dual-stack test above); this pins the tuple's form on every platform. A
+    # zone becomes the scope id; an IPv4 literal keeps the 2-tuple.
+    assert asyncio.run(nodemod._resolve("::1", 7)) == [(socket.AF_INET6, ("::1", 7, 0, 0))]
+    assert asyncio.run(nodemod._resolve("fe80::1%3", 7)) == [(socket.AF_INET6, ("fe80::1", 7, 0, 3))]
+    assert asyncio.run(nodemod._resolve("127.0.0.1", 7)) == [(socket.AF_INET, ("127.0.0.1", 7))]
+
+
 def test_dial_tries_addresses_in_resolver_order_and_stops_at_the_first_success():
     att = _Attempts({A[1]: (0, False), B[1]: (0, True), C[1]: (0, True)})
     got = asyncio.run(nodemod._dial("h", 1, deadline_s=2, resolve=_resolver([A, B, C]), attempt=att))

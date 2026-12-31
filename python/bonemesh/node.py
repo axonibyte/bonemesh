@@ -200,6 +200,24 @@ def _dial_order(addrs: list) -> list:
     return sorted(distinct, key=key)
 
 
+def _literal_sockaddr(family, host: str, port: int) -> tuple:
+    """The sockaddr tuple for dialing an IP literal, built without a lookup.
+
+    An IPv6 one is always the full (host, port, flowinfo, scope_id) form. On
+    Windows, asyncio's proactor loop hands the tuple to ConnectEx as is, and its
+    address parser reads every 2-tuple as IPv4, so ("::1", port) failed there
+    with WinError 10022 (found by the Windows run under Wine). A zone (%eth0 or
+    %5) becomes the scope id, as the resolver would make it.
+    """
+    if family != socket.AF_INET6:
+        return (host, port)
+    addr, _, zone = host.partition("%")
+    scope = 0
+    if zone:
+        scope = int(zone) if zone.isdigit() else socket.if_nametoindex(zone)
+    return (addr, port, 0, scope)
+
+
 async def _resolve(host: str, port: int) -> list:
     """(family, sockaddr) pairs for a dial, as the resolver gave them.
 
@@ -208,7 +226,7 @@ async def _resolve(host: str, port: int) -> list:
     """
     family = _literal(host)
     if family is not None:
-        return [(family, (host, port))]
+        return [(family, _literal_sockaddr(family, host, port))]
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return [(fam, addr) for fam, _, _, _, addr in infos]
 
