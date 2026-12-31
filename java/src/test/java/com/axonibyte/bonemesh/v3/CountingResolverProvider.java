@@ -21,7 +21,8 @@ import java.util.stream.Stream;
  * built-in resolver, unchanged, with every forward and reverse lookup recorded
  * so {@link DialAddressTest} can see whether a dial consulted it. One addition:
  * a name under {@link #TEST_SUFFIX} resolves to 127.0.0.1 here, so a test can
- * dial a fresh, never-cached name without the network.
+ * dial a fresh, never-cached name without the network; and a name under
+ * {@link #V6_FIRST_SUFFIX} resolves to two addresses.
  *
  * <p>It is JVM-wide by design of the SPI, so every test in this JVM resolves
  * through it; it only records and delegates, so their behaviour is the
@@ -35,6 +36,12 @@ public class CountingResolverProvider extends InetAddressResolverProvider {
   /** Names under this suffix resolve to 127.0.0.1 without leaving the JVM. */
   static final String TEST_SUFFIX = ".bonemesh-test";
 
+  /**
+   * Names under this suffix resolve to [::1, 127.0.0.1], in that order, so
+   * {@link SocketParityTest} can watch a dial fall through to a second address.
+   */
+  static final String V6_FIRST_SUFFIX = ".v6first" + TEST_SUFFIX;
+
   static void reset() { LOOKUPS.clear(); }
 
   @Override public InetAddressResolver get(Configuration configuration) {
@@ -43,6 +50,10 @@ public class CountingResolverProvider extends InetAddressResolverProvider {
       @Override public Stream<InetAddress> lookupByName(String host, LookupPolicy policy)
           throws UnknownHostException {
         LOOKUPS.add("name:" + host);
+        if(host.endsWith(V6_FIRST_SUFFIX))
+          return Stream.of(
+              InetAddress.getByAddress(host, new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }),
+              InetAddress.getByAddress(host, new byte[] { 127, 0, 0, 1 }));
         if(host.endsWith(TEST_SUFFIX))
           return Stream.of(InetAddress.getByAddress(host, new byte[] { 127, 0, 0, 1 }));
         return builtin.lookupByName(host, policy);

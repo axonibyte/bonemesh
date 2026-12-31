@@ -31,13 +31,15 @@ This is what the `bonemesh-java` reaper tenant (`java/.reaper.toml`) runs.
 ## Interop
 
 The neutral driver is [`../interop/drivers/java.sh`](../interop/drivers/java.sh)
-(`keygen` / `listen` / `connect` / `mesh`, plus `caps` and `--acks` /
-`--sessions`); it drives `InteropNode` from the shadow jar. See
+(`keygen` / `listen` / `connect` / `mesh`, plus `caps`, `--acks` /
+`--sessions`, and `--listen-host H` on every mode that starts a node); it drives `InteropNode` from the shadow jar. See
 [`../interop/README.md`](../interop/README.md) and
 [`../docs/testing.md`](../docs/testing.md).
 
 ## Embedding
 
-`Node.start(…)`, then `connect`, `send` / `sendMid`, and the `addDataListener` /
+`Node.start(…)` (the overload with a trailing `listenHost` sets the listen
+address; `null`, or the shorter overload, takes protocol.md §3.1's default of
+`::`, or `0.0.0.0` on a host without IPv6), then `connect`, `send` / `sendMid`, and the `addDataListener` /
 `addAckListener` callbacks. The worked example, alongside the other five
 languages, is in [`../docs/user-guide.md`](../docs/user-guide.md) §5.

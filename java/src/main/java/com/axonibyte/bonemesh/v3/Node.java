@@ -10,9 +10,16 @@ package com.axonibyte.bonemesh.v3;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ProtocolFamily;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.StandardProtocolFamily;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -85,7 +92,7 @@ public final class Node {
   private volatile boolean running = true;
 
   private Node(String label, String mesh, byte[] rootPublicKey, Certificate certificate,
-      Signer identity, int port) throws IOException {
+      Signer identity, int port, String listenHost) throws IOException {
     this.label = label;
     this.mesh = mesh;
     this.rootPublicKey = rootPublicKey;
@@ -93,7 +100,7 @@ public final class Node {
     this.identity = identity;
     this.routing = new RoutingTable(label);
     this.router = new Router(label, routing);
-    this.serverSocket = new ServerSocket(port);
+    this.serverSocket = listen(listenHost, port, Node::bindListener);
     this.acceptThread = new Thread(this::acceptLoop, "bonemesh-accept-" + label);
     this.acceptThread.setDaemon(true);
     this.acceptThread.start();
@@ -119,7 +126,181 @@ public final class Node {
    */
   public static Node start(String label, String mesh, byte[] rootPublicKey,
       Certificate certificate, Signer identity, int port) throws IOException {
-    return new Node(label, mesh, rootPublicKey, certificate, identity, port);
+    return start(label, mesh, rootPublicKey, certificate, identity, port, null);
+  }
+
+  /**
+   * Builds and starts a node listening on the given address and port
+   * (protocol.md &sect;3.1).
+   *
+   * <p>With {@code listenHost} {@code null} the node listens on {@code ::},
+   * accepting IPv6 peers and IPv4 peers as v4-mapped, and only if this host has
+   * no IPv6 on {@code 0.0.0.0} instead. A host given here is bound as given --
+   * an IPv4 address on an IPv4-only socket -- or the start fails; it never falls
+   * back.</p>
+   *
+   * @param label this node's label
+   * @param mesh the mesh identifier
+   * @param rootPublicKey the pinned raw ML-DSA-87 root public key
+   * @param certificate this node's membership certificate
+   * @param identity this node's ML-DSA-65 identity (with private key)
+   * @param port the listening port (0 for an ephemeral port)
+   * @param listenHost the address to listen on, or {@code null} for the default
+   * @return the started node
+   * @throws IOException if the server socket cannot be opened
+   */
+  public static Node start(String label, String mesh, byte[] rootPublicKey,
+      Certificate certificate, Signer identity, int port, String listenHost) throws IOException {
+    return new Node(label, mesh, rootPublicKey, certificate, identity, port, listenHost);
+  }
+
+  /** The listen backlog every implementation requests (protocol.md &sect;3.1). */
+  static final int LISTEN_BACKLOG = 65535;
+
+  /** One deadline for a whole dial, across every resolved address (&sect;3.1). */
+  static final int DIAL_DEADLINE_MILLIS = 5000;
+
+  /** Opens a listening socket on one address; the seam {@link #listen} decides through. */
+  @FunctionalInterface
+  interface Binder {
+    ServerSocket bind(InetAddress addr, int port) throws IOException;
+  }
+
+  /** Makes one connection attempt within the given timeout; the seam {@link #dial} spends through. */
+  @FunctionalInterface
+  interface Connector {
+    Socket connect(InetSocketAddress addr, int timeoutMillis) throws IOException;
+  }
+
+  /** The host cannot open or bind an IPv6 socket at all. */
+  static final class NoIPv6Exception extends SocketException {
+    private static final long serialVersionUID = 1L;
+    NoIPv6Exception(String msg) { super(msg); }
+  }
+
+  // The listener decision (protocol.md §3.1): an unset host binds ::, and falls
+  // back to 0.0.0.0 only when that bind failed for want of IPv6. A host the
+  // caller gave is bound as given or the start fails.
+  static ServerSocket listen(String listenHost, int port, Binder binder) throws IOException {
+    if(listenHost != null) return binder.bind(InetAddress.getByName(listenHost), port);
+    try {
+      return binder.bind(InetAddress.getByAddress(new byte[16]), port);
+    } catch(IOException e) {
+      if(!lacksIPv6(e)) throw e;
+      return binder.bind(InetAddress.getByAddress(new byte[4]), port);
+    }
+  }
+
+  // Whether a failed bind of :: means "this host has no IPv6": EAFNOSUPPORT,
+  // EADDRNOTAVAIL or EPROTONOSUPPORT, per the spec (the last is what a FreeBSD
+  // jail without ip6 returns from socket(AF_INET6)). The JDK surfaces no errno,
+  // only strerror text (Linux and FreeBSD spell the first two differently) or,
+  // when the JVM found no IPv6 at startup, an UnsupportedOperationException that
+  // bindListener turns into NoIPv6Exception. Everything else -- a port in use
+  // above all -- is a real failure and must not be retried on IPv4.
+  static boolean lacksIPv6(IOException e) {
+    if(e instanceof NoIPv6Exception) return true;
+    String m = e.getMessage();
+    if(m == null) return false;
+    return m.contains("assign requested address")       // EADDRNOTAVAIL
+        || m.contains("family not supported")           // EAFNOSUPPORT
+        || m.contains("Protocol not supported")         // EPROTONOSUPPORT
+        || m.contains("Protocol family unavailable");    // the JDK, IPv6 absent
+  }
+
+  // Opens the listening socket for one address, in that address's own family:
+  // an IPv4 address gets an IPv4 socket. (A plain ServerSocket on a dual-stack
+  // JVM is always IPv6 and treats 0.0.0.0 as ::, which would accept IPv6 peers
+  // on a listener the caller asked to keep to IPv4.) The JDK clears
+  // IPV6_V6ONLY on every IPv6 socket it opens, which is what lets :: accept
+  // IPv4 peers on FreeBSD, where the system default is on; Java has no option
+  // through which to set or read it.
+  static ServerSocket bindListener(InetAddress addr, int port) throws IOException {
+    boolean v6 = addr instanceof Inet6Address;
+    ProtocolFamily family = v6 ? StandardProtocolFamily.INET6 : StandardProtocolFamily.INET;
+    ServerSocketChannel ch;
+    try {
+      ch = ServerSocketChannel.open(family);
+    } catch(UnsupportedOperationException e) {
+      throw new NoIPv6Exception("IPv6 is not available on this host: " + e.getMessage());
+    }
+    try {
+      ServerSocket ss = ch.socket();
+      ss.setReuseAddress(true);
+      ss.bind(new InetSocketAddress(addr, port), LISTEN_BACKLOG);
+      return ss;
+    } catch(IOException | RuntimeException e) {
+      closeQuietly(ch);
+      throw e;
+    }
+  }
+
+  // Resolves the host and dials it under one deadline (protocol.md §3.1). The
+  // clock starts before resolution, so a slow lookup spends the same budget.
+  static Socket dial(String host, int port) throws IOException {
+    long start = System.nanoTime();
+    InetAddress[] addrs = InetAddress.getAllByName(host);
+    long spent = (System.nanoTime() - start) / 1_000_000L;
+    return dial(addrs, port, DIAL_DEADLINE_MILLIS - spent, Node::connectOnce);
+  }
+
+  // Tries each address in the resolver's order, one at a time and never two at
+  // once, and gives each attempt everything that remains of the one deadline:
+  // the deadline is not divided between addresses. When it is spent, no further
+  // address is tried.
+  static Socket dial(InetAddress[] addrs, int port, long deadlineMillis, Connector connector)
+      throws IOException {
+    long end = System.nanoTime() + deadlineMillis * 1_000_000L;
+    IOException last = null;
+    for(InetAddress addr : addrs) {
+      long remaining = (end - System.nanoTime()) / 1_000_000L;
+      // Never 0: Socket.connect reads a zero timeout as "wait forever".
+      if(remaining <= 0) {
+        SocketTimeoutException t = new SocketTimeoutException(
+            "dial timed out after " + deadlineMillis + " ms");
+        if(last != null) t.addSuppressed(last);
+        throw t;
+      }
+      try {
+        return connector.connect(new InetSocketAddress(addr, port),
+            (int) Math.min(remaining, Integer.MAX_VALUE));
+      } catch(IOException e) {
+        last = e;
+      }
+    }
+    if(last == null) throw new java.net.UnknownHostException("no address to dial");
+    throw last;
+  }
+
+  private static Socket connectOnce(InetSocketAddress addr, int timeoutMillis) throws IOException {
+    Socket socket = new Socket();
+    try {
+      socket.connect(addr, timeoutMillis);
+      return socket;
+    } catch(IOException | RuntimeException e) {
+      closeQuietly(socket);
+      throw e;
+    }
+  }
+
+  // Every accepted and every dialed socket (protocol.md §3.1): Nagle off, since
+  // a frame is a whole line written at once; kernel keepalive off, since
+  // liveness is the protocol's own probe. Both set, never inherited.
+  private static Socket configure(Socket socket) throws SocketException {
+    socket.setTcpNoDelay(true);
+    socket.setKeepAlive(false);
+    return socket;
+  }
+
+  // Package-visible test seams: the listening socket, and the socket under a
+  // registered link (null when there is none), so a test can read options back.
+  ServerSocket listenSocketForTest() {
+    return serverSocket;
+  }
+
+  Socket socketForTest(String peer) {
+    PeerLink link = links.get(peer);
+    return link == null ? null : link.socket;
   }
 
   // Package-visible test seam: swap in tunables with explicit values so the
@@ -168,8 +349,13 @@ public final class Node {
    */
   public String connect(String host, int port)
       throws IOException, Handshake.HandshakeException {
-    Socket socket = new Socket();
-    socket.connect(new InetSocketAddress(host, port), 5000);
+    Socket socket = dial(host, port);
+    try {
+      configure(socket);
+    } catch(IOException e) {
+      closeQuietly(socket);
+      throw e;
+    }
     long now = System.currentTimeMillis() / 1000L;
     Handshake hs = Handshake.initiator(mesh, rootPublicKey, now, certificate, identity, rng);
     OutputStream out = socket.getOutputStream();
@@ -501,6 +687,12 @@ public final class Node {
     while(running) {
       try {
         Socket socket = serverSocket.accept();
+        try {
+          configure(socket);
+        } catch(IOException e) {
+          closeQuietly(socket);
+          continue;
+        }
         Thread t = new Thread(() -> respondAndServe(socket), "bonemesh-conn-" + label);
         t.setDaemon(true);
         t.start();

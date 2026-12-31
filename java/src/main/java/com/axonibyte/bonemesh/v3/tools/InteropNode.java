@@ -68,10 +68,15 @@ public final class InteropNode {
     String mesh = f.get("mesh");
     String label = cert.label();
     long seconds = Long.parseLong(f.getOrDefault("seconds", "10"));
+    // --listen-host H (optional, every mode that starts a node, and so a
+    // listener): the address the node listens on; absent = the default
+    // (protocol.md §3.1: ::, or 0.0.0.0 on a host without IPv6).
+    String listenHost = f.get("listen-host");
 
     switch(args[0]) {
       case "listen": {
-        Node node = Node.start(label, mesh, rootPub, cert, identity, Integer.parseInt(f.get("port")));
+        Node node = Node.start(label, mesh, rootPub, cert, identity,
+            Integer.parseInt(f.get("port")), listenHost);
         java.nio.file.Path out = Paths.get(f.get("out"));
         node.addDataListener(payload -> appendLine(out, payload.toString()));
         wireAcks(node, f);
@@ -84,7 +89,7 @@ public final class InteropNode {
         break;
       }
       case "connect": {
-        Node node = Node.start(label, mesh, rootPub, cert, identity, 0);
+        Node node = Node.start(label, mesh, rootPub, cert, identity, 0, listenHost);
         wireAcks(node, f);
         node.connect(f.get("host"), Integer.parseInt(f.get("port")));
         JSONObject payload = new JSONObject(readString(f.get("message")));
@@ -111,7 +116,7 @@ public final class InteropNode {
       // already forwards.
       case "mesh": {
         Node node = Node.start(label, mesh, rootPub, cert, identity,
-            Integer.parseInt(f.getOrDefault("port", "0")));
+            Integer.parseInt(f.getOrDefault("port", "0")), listenHost);
         if(f.containsKey("out")) {
           java.nio.file.Path out = Paths.get(f.get("out"));
           node.addDataListener(payload -> appendLine(out, payload.toString()));
