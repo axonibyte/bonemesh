@@ -20,14 +20,49 @@ exec = "container"
 # the prerequisites the port depends on — the CLI, the sodium extension, the
 # sockets extension (installed first if absent), and an openssl CLI that offers
 # ML-DSA — so a wrong image fails here, loudly, rather than deep inside a test.
+#
+# The Windows run below needs a Windows openssl CLI on its PATH, as the port shells
+# out to `openssl` for ML-KEM and ML-DSA, and OpenSSL publishes no Windows
+# binaries. So the build compiles openssl.exe from the OpenSSL 3.5.10 source
+# release (sha256-pinned), statically, with mingw-w64, into the win cache, once
+# per session.
 image = "docker.io/library/php@sha256:9ebdf4c28ab12c02085e171c31e22ac5f7bbb6a9f6927e3bc3dfe7ee23df51e0"
-cmd = "php -v && php -r 'exit(extension_loaded(\"sodium\") ? 0 : 1);' && { php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' || docker-php-ext-install sockets >/dev/null; } && php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' && command -v openssl && openssl version && openssl list -signature-algorithms | grep -qi mldsa65"
+cmd = "set -e; php -v && php -r 'exit(extension_loaded(\"sodium\") ? 0 : 1);' && { php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' || docker-php-ext-install sockets >/dev/null; } && php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' && command -v openssl && openssl version && openssl list -signature-algorithms | grep -qi mldsa65; C=\"$REAPER_CACHE_WIN\"; O=\"$C/openssl-3.5.10-mingw64\"; T=\"$C/openssl-3.5.10.tar.gz\"; if [ ! -f \"$O/openssl.exe\" ]; then apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 make perl curl >/dev/null; curl -sSfL -o \"$T\" https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz; echo \"809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  $T\" | sha256sum -c; rm -rf \"$C/openssl-src\"; mkdir \"$C/openssl-src\"; tar -xzf \"$T\" -C \"$C/openssl-src\" --strip-components=1; cd \"$C/openssl-src\"; ./Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- no-shared no-tests no-docs -static >/dev/null; make -j4 build_programs >/dev/null; mkdir -p \"$O\"; cp apps/openssl.exe \"$O/\"; fi"
+# win holds the Windows openssl, the Windows PHP and the Wine prefix: they are too
+# large for the guest's root disk.
+cache = ["win"]
 
 [run]
 # No pipe into tee: /bin/sh may be dash (no pipefail, no PIPESTATUS), and the
 # suite's exit status is the whole point. Redirect to a file, capture the real
 # status, echo the log for the live view, then re-raise the status.
-cmd = "{ php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' || docker-php-ext-install sockets >/dev/null; } && php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' || { echo 'ext/sockets is not loaded'; exit 1; }; php tests/run.php > \"$REAPER_OUT\"/phptest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/phptest.log; exit $s"
+#
+# Then the same test runner under Wine 10 (Debian trixie's, 64-bit loader), with
+# the windows.php.net build of the same PHP 8.5.10 (NTS, x64, VS17), pinned by
+# sha256, with the sodium and sockets extensions loaded, as the Linux image has
+# them (a php.ini beside php.exe that says only that, so the PHP children the
+# tests and the node's lookup child start load them too; php_sockets.dll ships
+# in the zip), and the openssl.exe built above on Wine's PATH. PHP refuses to start on
+# Wine's own VCRUNTIME140.dll (it reports version 2.44 against the 14.44 PHP was
+# linked with), so Microsoft's own vcruntime140, vcruntime140_1 and msvcp140
+# 14.44.35211 sit beside php.exe and load native (Microsoft's app-local
+# deployment). They come from the Visual C++ 2015-2022 redistributable, pinned by
+# the sha256 its download URL carries. Its installer is a 32-bit program, which
+# this 64-bit-only Wine cannot run, so its payload cabinet (at a fixed offset in
+# that pinned file) is unpacked with bsdtar instead, as winetricks does.
+#
+# Everything the Windows PHP touches lives on the container's own filesystem
+# (/root/win), the sources included as a copy of src/, tests/ and bin/: under Wine,
+# PHP's realpath() and directory listing fail on the guest's ZFS mounts (the tree
+# and the caches; file_exists() succeeds there), so require of a path with ".."
+# and tempnam() in a temp dir there both fail. A probe showed the same calls
+# succeed on the container's overlay filesystem. The runner's checks
+# assert sodium is loaded and that this openssl offers ML-DSA, as the build does
+# for Linux. This container does not keep what [build] installed, so Wine is
+# installed here. Wine runs Winsock over Linux sockets: it proves PHP's Windows
+# socket paths and Windows' IPV6_V6ONLY-on default, but not a real Windows
+# kernel's quirks. Both suites always run; the step fails if either does.
+cmd = "{ php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' || docker-php-ext-install sockets >/dev/null; } && php -r 'exit(extension_loaded(\"sockets\") ? 0 : 1);' || { echo 'ext/sockets is not loaded'; exit 1; }; php tests/run.php > \"$REAPER_OUT\"/phptest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/phptest.log; C=\"$REAPER_CACHE_WIN\"; O=\"$C/openssl-3.5.10-mingw64\"; Z=\"$C/php-8.5.10-nts-Win32-vs17-x64.zip\"; SUM=22ec430195984d233eb9e62c637a945bbcda06efca2f392d9d96d62c6acd34f8; V=\"$C/VC_redist.x64-14.44.35211.exe\"; VSUM=cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b; R=/root/win; W=/usr/lib/wine/wine64; w=1; { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 unzip curl libarchive-tools >/dev/null && $W --version && { echo \"$SUM  $Z\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$Z\" https://downloads.php.net/~windows/releases/archives/php-8.5.10-nts-Win32-vs17-x64.zip; } && echo \"$SUM  $Z\" | sha256sum -c && rm -rf \"$R\" && mkdir -p \"$R/php\" \"$R/openssl\" \"$R/tree\" && unzip -q \"$Z\" -d \"$R/php\" && cp \"$O/openssl.exe\" \"$R/openssl/\" && cp -R src tests bin \"$R/tree/\" && echo \"extension_dir=Z:$R/php/ext\" > \"$R/php/php.ini\" && echo extension=sodium >> \"$R/php/php.ini\" && echo extension=sockets >> \"$R/php/php.ini\" && export WINEPREFIX=\"$R/prefix\" WINEPATH=\"Z:$R/openssl\" WINEDEBUG=-all && { $W wineboot --init >/dev/null 2>&1; true; } && { echo \"$VSUM  $V\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$V\" https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe; } && echo \"$VSUM  $V\" | sha256sum -c && mkdir \"$R/vcredist\" && tail -c +686153 \"$V\" > \"$R/vcredist/payload.cab\" && bsdtar -xf \"$R/vcredist/payload.cab\" -C \"$R/vcredist\" a12 && for d in vcruntime140 vcruntime140_1 msvcp140; do bsdtar -xOf \"$R/vcredist/a12\" $d.dll_amd64 > \"$R/php/$d.dll\"; done && [ -s \"$R/php/vcruntime140.dll\" ] && [ -s \"$R/php/vcruntime140_1.dll\" ] && [ -s \"$R/php/msvcp140.dll\" ] && export WINEDLLOVERRIDES='vcruntime140,vcruntime140_1,msvcp140=n' && P=\"$R/php/php.exe\" && $W $P -r 'echo PHP_OS_FAMILY, \" \", PHP_VERSION, PHP_EOL; exit(extension_loaded(\"sodium\") && extension_loaded(\"sockets\") ? 0 : 1);' && $W \"$R/openssl/openssl.exe\" version && $W \"$R/openssl/openssl.exe\" list -signature-algorithms | grep -qi mldsa65 && $W $P \"Z:$R/tree/tests/run.php\"; } > \"$REAPER_OUT\"/winetest.log 2>&1 && w=0; cat \"$REAPER_OUT\"/winetest.log; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [resources]
 cores = 4
