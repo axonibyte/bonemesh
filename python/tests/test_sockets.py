@@ -365,6 +365,23 @@ class _Attempts:
             self.in_flight -= 1
 
 
+def test_dial_tries_the_spec_order_of_the_resolvers_set():
+    # The dial order (§3.1) depends only on the set the resolver gave:
+    # duplicates removed, IPv6 first, then IPv4, each ascending by address
+    # bytes, so 192.0.2.2 comes before 192.0.2.10 where a text sort would not.
+    # The same set is in every port's suite, written out rather than shared.
+    def pair(ip):
+        if ":" in ip:
+            return (socket.AF_INET6, (ip, 7, 0, 0))
+        return (socket.AF_INET, (ip, 7))
+    given = ["192.0.2.2", "2001:db8::2", "192.0.2.10", "2001:db8::1", "192.0.2.2", "10.0.0.1", "2001:db8::1", "::1"]
+    want = ["::1", "2001:db8::1", "2001:db8::2", "10.0.0.1", "192.0.2.2", "192.0.2.10"]
+    att = _Attempts({pair(ip)[1]: (0, False) for ip in given})
+    with pytest.raises(ConnectionRefusedError):
+        asyncio.run(nodemod._dial("h", 7, deadline_s=2, resolve=_resolver([pair(ip) for ip in given]), attempt=att))
+    assert [a[0] for a in att.order] == want
+
+
 def test_dial_tries_addresses_in_resolver_order_and_stops_at_the_first_success():
     att = _Attempts({A[1]: (0, False), B[1]: (0, True), C[1]: (0, True)})
     got = asyncio.run(nodemod._dial("h", 1, deadline_s=2, resolve=_resolver([A, B, C]), attempt=att))

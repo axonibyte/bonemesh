@@ -105,24 +105,54 @@ fn gave_up() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "writer gave up on a link being torn down")
 }
 
-/// Dials `host:port`: resolves it, then tries each address in the resolver's
-/// order, one at a time, all under one [`DIAL_BUDGET`]. The returned stream is
-/// already [`tune`]d.
+/// Dials `host:port`: resolves it, puts the answers in the §3.1 dial order
+/// ([`dial_order`]), then tries each address one at a time, all under one
+/// [`DIAL_BUDGET`]. The returned stream is already [`tune`]d.
 pub(crate) fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
     dial_via(host, port, system_resolve)
 }
 
 /// [`dial`] with the resolver supplied, so a resolver that hangs can be tested.
 pub(crate) fn dial_via(host: &str, port: u16, resolve: Resolver) -> io::Result<TcpStream> {
-    let start = Instant::now();
-    let addrs = resolve_within(host, port, DIAL_BUDGET, resolve)?;
-    let budget = DIAL_BUDGET.saturating_sub(start.elapsed());
-    let stream = dial_with(&addrs, budget, Instant::now, TcpStream::connect_timeout)?;
+    let stream = dial_resolving(host, port, resolve, TcpStream::connect_timeout)?;
     tune(&stream)?;
     Ok(stream)
 }
 
-/// A name resolver: `host`'s addresses, with `port`, in the resolver's order.
+/// [`dial_via`] with the per-address connector supplied too, so the order the
+/// dial tries a resolver's answers in can be tested.
+pub(crate) fn dial_resolving(
+    host: &str,
+    port: u16,
+    resolve: Resolver,
+    connect: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
+    let start = Instant::now();
+    let addrs = dial_order(resolve_within(host, port, DIAL_BUDGET, resolve)?);
+    let budget = DIAL_BUDGET.saturating_sub(start.elapsed());
+    dial_with(&addrs, budget, Instant::now, connect)
+}
+
+/// The §3.1 dial order, computed from the set alone: duplicates removed, IPv6
+/// first, then IPv4, each group ascending by address bytes. The resolver's own
+/// order is not used (it follows host policy, and not every runtime can obtain
+/// it), so every port dials alike. Addresses differing only in IPv6 scope keep
+/// their relative order (a stable sort).
+pub(crate) fn dial_order(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+    for a in addrs {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out.sort_by_key(|a| match a.ip() {
+        IpAddr::V6(ip) => (false, ip.octets()),
+        IpAddr::V4(ip) => (true, ip.to_ipv6_mapped().octets()),
+    });
+    out
+}
+
+/// A name resolver: `host`'s addresses, with `port`, as the resolver gave them.
 pub(crate) type Resolver = fn(&str, u16) -> io::Result<Vec<SocketAddr>>;
 
 /// The system resolver: std's blocking getaddrinfo, which has no timeout.
@@ -429,6 +459,26 @@ pub(crate) mod tests {
         }
     }
 
+    // The dial order (§3.1) depends only on the set the resolver gave: duplicates
+    // removed, IPv6 first, then IPv4, each ascending by address bytes, so
+    // 192.0.2.2 comes before 192.0.2.10 where a text sort would not. The same set
+    // is in every port's suite, written out rather than shared.
+    fn unsorted_resolver(_: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        let set = ["192.0.2.2", "2001:db8::2", "192.0.2.10", "2001:db8::1", "192.0.2.2", "10.0.0.1", "2001:db8::1", "::1"];
+        Ok(set.iter().map(|s| SocketAddr::new(s.parse().unwrap(), port)).collect())
+    }
+
+    #[test]
+    fn dial_tries_the_spec_order() {
+        let tried = RefCell::new(Vec::new());
+        let r = dial_resolving("peer.test", 7, unsorted_resolver, |a, _| {
+            tried.borrow_mut().push(a.ip().to_string());
+            Err(os_err(k::ECONNREFUSED))
+        });
+        assert!(r.is_err());
+        assert_eq!(*tried.borrow(), ["::1", "2001:db8::1", "2001:db8::2", "10.0.0.1", "192.0.2.2", "192.0.2.10"]);
+    }
+
     // Listen host (§3.1): a literal IP address, never a name, refused before any
     // socket is made; the empty string means unset. The same vectors are in every
     // port's suite, written out rather than shared.
@@ -516,7 +566,7 @@ pub(crate) mod tests {
         vec!["[2001:db8::1]:1".parse().unwrap(), "192.0.2.1:1".parse().unwrap(), "192.0.2.2:1".parse().unwrap()]
     }
 
-    // In resolver order, one at a time, stopping at the first that connects; the
+    // In the order given, one at a time, stopping at the first that connects; the
     // first attempt may use the whole budget (not a share), the next whatever the
     // first left.
     #[test]

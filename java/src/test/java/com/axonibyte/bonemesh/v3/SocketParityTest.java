@@ -305,6 +305,27 @@ public class SocketParityTest {
     return InetAddress.getByAddress(new byte[] { 10, 0, 0, (byte) last });
   }
 
+  // The dial order (§3.1) depends only on the set the resolver gave: duplicates
+  // removed, IPv6 first, then IPv4, each ascending by address bytes, so
+  // 192.0.2.2 comes before 192.0.2.10 where a text sort would not. The same set
+  // is in every port's suite, written out rather than shared.
+  @Test void dialTriesTheSpecOrderOfTheResolverSet() throws Exception {
+    List<String> given = List.of("192.0.2.2", "2001:db8::2", "192.0.2.10", "2001:db8::1", "192.0.2.2",
+        "10.0.0.1", "2001:db8::1", "::1");
+    InetAddress[] addrs = new InetAddress[given.size()];
+    for(int i = 0; i < addrs.length; i++) addrs[i] = InetAddress.ofLiteral(given.get(i));
+    List<InetAddress> tried = new ArrayList<>();
+    Node.Connector c = (addr, timeout) -> {
+      tried.add(addr.getAddress());
+      throw new ConnectException("refused");
+    };
+    assertThrows(ConnectException.class, () -> Node.dial(addrs, 9, 5000, c));
+    List<InetAddress> want = new ArrayList<>();
+    for(String a : List.of("::1", "2001:db8::1", "2001:db8::2", "10.0.0.1", "192.0.2.2", "192.0.2.10"))
+      want.add(InetAddress.ofLiteral(a));
+    assertEquals(want, tried);
+  }
+
   @Test void dialTriesEachAddressInOrderOneAtATimeUnderOneDeadline() throws Exception {
     List<Attempt> attempts = new CopyOnWriteArrayList<>();
     AtomicInteger inFlight = new AtomicInteger();
@@ -326,7 +347,7 @@ public class SocketParityTest {
     try(Socket s = Node.dial(addrs, 9, 5000, c)) {
       assertEquals(3, attempts.size(), "not every address was tried");
       for(int i = 0; i < 3; i++)
-        assertEquals(addrs[i], attempts.get(i).addr, "attempt " + i + " out of resolver order");
+        assertEquals(addrs[i], attempts.get(i).addr, "attempt " + i + " out of order");
       assertEquals(1, maxInFlight.get(), "two attempts were in flight at once");
       // Each attempt gets what remains of the one deadline, not a slice of it.
       assertTrue(attempts.get(0).timeout > 4800, "first attempt got " + attempts.get(0).timeout);

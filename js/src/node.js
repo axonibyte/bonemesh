@@ -205,8 +205,44 @@ function lookupAll(host) {
   const family = net.isIP(host);
   if (family) return Promise.resolve([{ address: host, family }]);
   return new Promise((resolve, reject) => {
-    // order 'verbatim': the resolver's order, whatever the process-wide default.
+    // order 'verbatim' keeps the process-wide default out of it; _dialOrder
+    // then decides the order from the set alone.
     dns.lookup(host, { all: true, order: 'verbatim' }, (err, addrs) => (err ? reject(err) : resolve(addrs)));
+  });
+}
+
+// An address's bytes (4 for IPv4, 16 for IPv6), for the dial order. The
+// resolver hands back well-formed text, so this expands it rather than checks
+// it: `::`, an embedded IPv4 tail, and a zone (ignored here) are all it meets.
+function addressBytes(address) {
+  const a = address.split('%')[0];
+  if (net.isIPv4(a)) return a.split('.').map(Number);
+  const words = (part) => (part === '' ? [] : part.split(':')).flatMap((g) => {
+    if (!g.includes('.')) return [parseInt(g, 16)];
+    const [w, x, y, z] = g.split('.').map(Number);
+    return [(w << 8) | x, (y << 8) | z];
+  });
+  const [head, tail] = a.includes('::') ? a.split('::') : [a, null];
+  const hw = words(head);
+  const tw = tail === null ? [] : words(tail);
+  const all = tail === null ? hw : [...hw, ...Array(8 - hw.length - tw.length).fill(0), ...tw];
+  return all.flatMap((w) => [w >> 8, w & 0xff]);
+}
+
+// The §3.1 dial order, computed from the set alone: duplicates removed, IPv6
+// first, then IPv4, each group ascending by address bytes. The resolver's own
+// order is not used (it follows host policy, and not every runtime can obtain
+// it), so every port dials alike. Addresses differing only in zone keep their
+// relative order (Array.prototype.sort is stable).
+export function _dialOrder(addrs) {
+  const seen = new Set();
+  const distinct = addrs.filter(({ address }) => !seen.has(address) && seen.add(address));
+  const key = ({ address }) => [net.isIPv4(address.split('%')[0]) ? 1 : 0, ...addressBytes(address)];
+  return distinct.sort((x, y) => {
+    const kx = key(x);
+    const ky = key(y);
+    for (let i = 0; i < Math.min(kx.length, ky.length); i++) if (kx[i] !== ky[i]) return kx[i] - ky[i];
+    return 0;
   });
 }
 
@@ -233,8 +269,8 @@ function attempt(address, port, ms) {
   });
 }
 
-// Dials host:port per §3.1: every resolved address in resolver order, one at a
-// time, under one deadline for the whole dial (resolution included), each attempt
+// Dials host:port per §3.1: every resolved address in the dial order
+// (_dialOrder), one at a time, under one deadline for the whole dial (resolution included), each attempt
 // allowed all that remains of it. Resolves the connected socket. Internal, by the
 // leading underscore: exported only as a test seam.
 export async function _dial(host, port) {
@@ -250,7 +286,7 @@ export async function _dial(host, port) {
     clearTimeout(timer);
   }
   let last = timeoutError(host, port);
-  for (const { address } of addrs) {
+  for (const { address } of _dialOrder(addrs)) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) { last = timeoutError(host, port); break; }
     try {

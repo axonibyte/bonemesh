@@ -316,15 +316,35 @@ public final class Node {
     }
   }
 
-  // Tries each address in the resolver's order, one at a time and never two at
-  // once, and gives each attempt everything that remains of the one deadline:
-  // the deadline is not divided between addresses. When it is spent, no further
-  // address is tried.
+  // The §3.1 dial order, computed from the set alone: duplicates removed, IPv6
+  // first, then IPv4, each group ascending by address bytes. The resolver's own
+  // order is not used (getAllByName reorders by the JVM-wide
+  // java.net.preferIPv6Addresses, and every resolver follows host policy), so
+  // every port dials alike. Addresses differing only in IPv6 scope keep their
+  // relative order (List.sort is stable).
+  static List<InetAddress> dialOrder(InetAddress[] addrs) {
+    // Keyed by the text, which carries an IPv6 scope: InetAddress.equals ignores
+    // it, and two scopes are two addresses.
+    Map<String, InetAddress> distinct = new LinkedHashMap<>();
+    for(InetAddress a : addrs) distinct.putIfAbsent(a.getHostAddress(), a);
+    List<InetAddress> out = new ArrayList<>(distinct.values());
+    out.sort((x, y) -> {
+      boolean x4 = x instanceof Inet4Address, y4 = y instanceof Inet4Address;
+      if(x4 != y4) return x4 ? 1 : -1;
+      return java.util.Arrays.compareUnsigned(x.getAddress(), y.getAddress());
+    });
+    return out;
+  }
+
+  // Tries each address in the dial order (dialOrder), one at a time and never
+  // two at once, and gives each attempt everything that remains of the one
+  // deadline: the deadline is not divided between addresses. When it is spent,
+  // no further address is tried.
   static Socket dial(InetAddress[] addrs, int port, long deadlineMillis, Connector connector)
       throws IOException {
     long end = System.nanoTime() + deadlineMillis * 1_000_000L;
     IOException last = null;
-    for(InetAddress addr : addrs) {
+    for(InetAddress addr : dialOrder(addrs)) {
       long remaining = (end - System.nanoTime()) / 1_000_000L;
       // Never 0: Socket.connect reads a zero timeout as "wait forever".
       if(remaining <= 0) {

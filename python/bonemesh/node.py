@@ -184,8 +184,24 @@ def _listener(listen_host: str | None, port: int, bind=_bind_listener) -> socket
     return bind(FALLBACK_LISTEN_HOST, port)
 
 
+def _dial_order(addrs: list) -> list:
+    """The §3.1 dial order of (family, sockaddr) pairs, computed from the set
+    alone: duplicates removed, IPv6 first, then IPv4, each group ascending by
+    address bytes. The resolver's own order is not used (it follows host
+    policy, and not every runtime can obtain it), so every port dials alike.
+    Addresses differing only in IPv6 scope keep their relative order (the sort
+    is stable)."""
+    distinct = list(dict.fromkeys((fam, addr) for fam, addr in addrs))
+
+    def key(pair):
+        ip = ipaddress.ip_address(pair[1][0])
+        return (ip.version == 4, ip.packed)
+
+    return sorted(distinct, key=key)
+
+
 async def _resolve(host: str, port: int) -> list:
-    """(family, sockaddr) pairs for a dial, in the resolver's order.
+    """(family, sockaddr) pairs for a dial, as the resolver gave them.
 
     A literal is used in place and never handed to the resolver (D29: dialled as
     that IP); a name goes through getaddrinfo.
@@ -212,8 +228,9 @@ async def _attempt(family, addr) -> socket.socket:
 
 async def _dial(host: str, port: int, *, deadline_s: float | None = None,
                 resolve=None, attempt=None) -> socket.socket:
-    """Connect to ``host`` per §3.1: resolve, then each address in the resolver's
-    order, one at a time (no Happy Eyeballs), all under ONE deadline -- each
+    """Connect to ``host`` per §3.1: resolve, then each address in the dial
+    order (``_dial_order``), one at a time (no Happy Eyeballs), all under ONE
+    deadline -- each
     attempt may use whatever of it remains; it is never divided between
     addresses. ``resolve`` and ``attempt`` are seams for the suite.
 
@@ -226,7 +243,7 @@ async def _dial(host: str, port: int, *, deadline_s: float | None = None,
     attempt = attempt or _attempt
     loop = asyncio.get_running_loop()
     async with asyncio.timeout_at(loop.time() + deadline_s):
-        addrs = await resolve(host, port)
+        addrs = _dial_order(await resolve(host, port))
         last: OSError | None = None
         for family, addr in addrs:
             try:

@@ -1301,15 +1301,13 @@ defmodule Bonemesh.Node do
   # A literal address is that one address and is never handed to the resolver (D29,
   # see dial_address/1).
   #
-  # Order: the resolver's own. :inet.getaddrs answers one family per call, so it
-  # cannot give that order. :net.getaddrinfo/1 is getaddrinfo(3) with AF_UNSPEC
-  # (OTP's own prim_net, not a NIF of ours), so the IPv4 and IPv6 answers come
-  # back interleaved exactly as the system resolver ranks them for the other
-  # ports.
+  # Order: the §3.1 dial order (dial_order/1), from the set alone. The lookup
+  # is :net.getaddrinfo/1, getaddrinfo(3) with AF_UNSPEC (OTP's own prim_net,
+  # not a NIF of ours), so both families come from one bounded call; the order
+  # it gives does not matter.
   #
   # `resolve` and `connect` are test seams: resolve is (name, timeout_ms) ->
-  # {:ok, [ip]} | {:error, reason}, its list in the resolver's order; connect has
-  # the shape of :gen_tcp.connect/4.
+  # {:ok, [ip]} | {:error, reason}; connect has the shape of :gen_tcp.connect/4.
   def dial_socket(host, port, resolve \\ &resolve_host/2, connect \\ &:gen_tcp.connect/4) do
     deadline = now_ms() + @dial_deadline_ms
 
@@ -1324,8 +1322,21 @@ defmodule Bonemesh.Node do
   defp dial_addresses(name, deadline, resolve) do
     case resolve.(name, max(deadline - now_ms(), 0)) do
       {:ok, []} -> {:error, :nxdomain}
+      {:ok, addrs} -> {:ok, dial_order(addrs)}
       other -> other
     end
+  end
+
+  @doc false
+  # The §3.1 dial order, computed from the set alone: duplicates removed, IPv6
+  # first, then IPv4, each group ascending by address bytes. The resolver's own
+  # order is not used (it follows host policy, and not every runtime can obtain
+  # it), so every port dials alike. An address tuple's elements are its bytes
+  # (IPv4) or 16-bit words (IPv6), so tuple order is byte order.
+  def dial_order(addrs) do
+    addrs
+    |> Enum.uniq()
+    |> Enum.sort_by(fn ip -> {tuple_size(ip) == 4, ip} end)
   end
 
   @doc false

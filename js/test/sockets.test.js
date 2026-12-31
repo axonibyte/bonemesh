@@ -380,7 +380,27 @@ function refuse(s) {
   s.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
 }
 
-test('dial tries each resolved address in resolver order, one at a time, never racing', async (t) => {
+// The dial order (§3.1) depends only on the set the resolver gave: duplicates
+// removed, IPv6 first, then IPv4, each ascending by address bytes, so 192.0.2.2
+// comes before 192.0.2.10 where a text sort would not. The same set is in every
+// port's suite, written out rather than shared.
+test('dial tries the spec order of the resolver set', async (t) => {
+  const st = fakeDial(t, ['192.0.2.2', '2001:db8::2', '192.0.2.10', '2001:db8::1', '192.0.2.2', '10.0.0.1', '2001:db8::1', '::1']);
+  // The rejection is awaited from the start, so it is handled when it happens.
+  const rejected = assert.rejects(_dial('peer.test', 7000));
+  // Refuse every attempt as it starts (more rounds than addresses, so a dial
+  // that tries too many still ends rather than waits on a mocked clock).
+  for (let i = 0; i < 10; i++) {
+    await flush();
+    const open = st.attempts.find((a) => !a.done);
+    if (open) refuse(open);
+  }
+  await rejected;
+  assert.deepEqual(st.attempts.map((a) => a.opts.host),
+    ['::1', '2001:db8::1', '2001:db8::2', '10.0.0.1', '192.0.2.2', '192.0.2.10']);
+});
+
+test('dial tries each address one at a time, never racing', async (t) => {
   const st = fakeDial(t, ['2001:db8::1', '192.0.2.1', '192.0.2.2']);
   const p = _dial('peer.test', 7000);
   await flush();

@@ -442,23 +442,28 @@ test('socket: a slow lookup leaves the connects only what remains of the 5 s', f
     // Made outside the arrow function, which would capture $tried by value.
     $refuse = sk_refuser($tried);
     assertThrows(fn () => sk_static('dial', ['slow.invalid', 7001, $refuse, $slow]));
-    assertEq(['127.0.0.1', '::1'], array_column($tried, 0), 'addresses tried');
+    assertEq(['::1', '127.0.0.1'], array_column($tried, 0), 'addresses tried, in the dial order');
     // At least the 1 s the lookup slept is gone from the first connect's time.
     assertTrue($tried[0][1] > 0 && $tried[0][1] <= 4.0, sprintf('the first connect was given %.2f s', $tried[0][1]));
     assertTrue($tried[1][1] <= $tried[0][1], 'the second connect was given a fresh timeout');
 });
 
-test('socket: dial tries the addresses one at a time, in the order the lookup returned', function () {
+// The dial order (§3.1) depends only on the set the resolver gave: duplicates
+// removed, IPv6 first, then IPv4, each ascending by address bytes, so 192.0.2.2
+// comes before 192.0.2.10 where a text sort would not. The same set is in every
+// port's suite, written out rather than shared.
+test('socket: dial tries the spec order of the lookup\'s set, one at a time', function () {
     $tried = [];
-    $lookup = [PHP_BINARY, '-r', 'echo "::1\n192.0.2.1\n127.0.0.1\n";'];
+    $given = ['192.0.2.2', '2001:db8::2', '192.0.2.10', '2001:db8::1', '192.0.2.2', '10.0.0.1', '2001:db8::1', '::1'];
+    $lookup = [PHP_BINARY, '-r', 'echo ' . var_export(implode("\n", $given) . "\n", true) . ';'];
     $err = '';
     try {
         sk_static('dial', ['many.invalid', 7001, sk_refuser($tried), $lookup]);
     } catch (\RuntimeException $e) {
         $err = $e->getMessage();
     }
-    assertEq(['::1', '192.0.2.1', '127.0.0.1'], array_column($tried, 0));
-    assertTrue(str_contains($err, '192.0.2.1: refused by the seam'), $err);
+    assertEq(['::1', '2001:db8::1', '2001:db8::2', '10.0.0.1', '192.0.2.2', '192.0.2.10'], array_column($tried, 0));
+    assertTrue(str_contains($err, '192.0.2.10: refused by the seam'), $err);
 });
 
 // The child's answer against getaddrinfo itself, asked in this process: the

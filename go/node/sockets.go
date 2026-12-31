@@ -1,10 +1,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -97,9 +99,9 @@ func dialPeer(host string, port int) (net.Conn, error) {
 	return dialWith(host, port, dialTimeout, resolveHost, connectAddr)
 }
 
-// dialWith resolves host, then tries each address in the resolver's order, one
-// at a time, never racing two. One deadline covers the whole dial and each
-// attempt is handed all that remains of it.
+// dialWith resolves host, puts the answers in the §3.1 dial order, then tries
+// each address one at a time, never racing two. One deadline covers the whole
+// dial and each attempt is handed all that remains of it.
 func dialWith(host string, port int, timeout time.Duration, resolve resolveFunc, connect connectFunc) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -107,6 +109,7 @@ func dialWith(host string, port int, timeout time.Duration, resolve resolveFunc,
 	if err != nil {
 		return nil, err
 	}
+	addrs = dialOrder(addrs)
 	if len(addrs) == 0 {
 		return nil, &net.DNSError{Err: "no addresses", Name: host, IsNotFound: true}
 	}
@@ -129,8 +132,46 @@ func dialWith(host string, port int, timeout time.Duration, resolve resolveFunc,
 	return nil, firstErr
 }
 
-// resolveHost returns host's addresses in the resolver's order. A literal
-// address resolves to itself without a lookup.
+// dialOrder is the §3.1 dial order, computed from the set alone: duplicates
+// removed, IPv6 first, then IPv4, each group ascending by address bytes. The
+// resolver's own order is not used (Go's pure-Go resolver sorts by its own RFC
+// 6724 table, other runtimes by host policy), so every port dials alike.
+// Addresses differing only in zone keep their relative order (a stable sort).
+// Text that is not an address, which no resolver returns, goes last as given.
+func dialOrder(addrs []string) []string {
+	var ips []netip.Addr
+	var rest []string
+	seen := map[netip.Addr]bool{}
+	for _, s := range addrs {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			rest = append(rest, s)
+			continue
+		}
+		if !seen[a] {
+			seen[a] = true
+			ips = append(ips, a)
+		}
+	}
+	slices.SortStableFunc(ips, func(x, y netip.Addr) int {
+		if x.Is4() != y.Is4() {
+			if x.Is4() {
+				return 1 // IPv4 after IPv6
+			}
+			return -1
+		}
+		xb, yb := x.As16(), y.As16()
+		return bytes.Compare(xb[:], yb[:])
+	})
+	out := make([]string, 0, len(ips)+len(rest))
+	for _, a := range ips {
+		out = append(out, a.String())
+	}
+	return append(out, rest...)
+}
+
+// resolveHost returns host's addresses as the resolver gave them; dialWith
+// orders them. A literal address resolves to itself without a lookup.
 func resolveHost(ctx context.Context, host string) ([]string, error) {
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {

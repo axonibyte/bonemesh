@@ -317,7 +317,7 @@ defmodule Bonemesh.SocketTest do
   defp now, do: System.monotonic_time(:millisecond)
 
   # A resolver seam: records the name and the timeout it was given, takes
-  # `delay_ms`, then gives `answer`, a list already in the resolver's order.
+  # `delay_ms`, then gives `answer`, a list in whatever order the test chose.
   defp resolver(answer, delay_ms \\ 0) do
     me = self()
 
@@ -349,11 +349,23 @@ defmodule Bonemesh.SocketTest do
     end
   end
 
-  test "dial tries addresses in the resolver's order, one at a time, each with all that remains of one 5 s deadline" do
-    # IPv4 first and the families interleaved, as a resolver preferring IPv4
-    # (an /etc/gai.conf precedence line, say) answers. The lookup takes 100 ms,
-    # so resolution visibly spends the same deadline.
-    resolve = resolver({:ok, [@a4a, @a6, @a4b]}, 100)
+  # The dial order (§3.1) depends only on the set the resolver gave: duplicates
+  # removed, IPv6 first, then IPv4, each ascending by address bytes, so
+  # 192.0.2.2 comes before 192.0.2.10 where a text sort would not. The same set
+  # is in every port's suite, written out rather than shared.
+  test "dial tries the spec order of the resolver's set" do
+    ip = fn s -> {:ok, a} = :inet.parse_strict_address(String.to_charlist(s)); a end
+    given = ~w(192.0.2.2 2001:db8::2 192.0.2.10 2001:db8::1 192.0.2.2 10.0.0.1 2001:db8::1 ::1)
+    want = ~w(::1 2001:db8::1 2001:db8::2 10.0.0.1 192.0.2.2 192.0.2.10)
+    connect = recording_connect(fn _, _, _, _ -> {:error, :econnrefused} end)
+    assert Node.dial_socket("peer.example", 4711, resolver({:ok, Enum.map(given, ip)}), connect) == {:error, :econnrefused}
+    assert Enum.map(attempts(), & &1.ip) == Enum.map(want, ip)
+  end
+
+  test "dial tries addresses one at a time, each with all that remains of one 5 s deadline" do
+    # Already in the dial order. The lookup takes 100 ms, so resolution visibly
+    # spends the same deadline.
+    resolve = resolver({:ok, [@a6, @a4a, @a4b]}, 100)
 
     connect =
       recording_connect(fn
@@ -369,7 +381,7 @@ defmodule Bonemesh.SocketTest do
     assert t > 4900 and t <= 5000, "the lookup was not given the dial's deadline: #{t}"
 
     tried = attempts()
-    assert Enum.map(tried, & &1.ip) == [@a4a, @a6, @a4b]
+    assert Enum.map(tried, & &1.ip) == [@a6, @a4a, @a4b]
     # Sequential: every attempt ran in the caller, and none started before the one
     # before it ended.
     assert Enum.all?(tried, &(&1.pid == self())), "an attempt ran in another process"
@@ -476,15 +488,15 @@ defmodule Bonemesh.SocketTest do
     assert Enum.all?(addrs, &(&1 in v4 or &1 in v6))
   end
 
-  test "a real dial of localhost tries the resolver's answers in order until 127.0.0.1 connects" do
-    # Only 127.0.0.1 listens, so every address the resolver ranks above it is
-    # tried and refused first: ::1 on a host with the default RFC 6724 policy, and
-    # nothing on one that ranks IPv4 first (as FreeBSD's ip6addrctl does in a jail
-    # without IPv6). That the order is the resolver's own is the seam tests' to
-    # prove; this proves a real dial takes the real resolver's list as it comes.
+  test "a real dial of localhost tries ::1 (when it resolves) before 127.0.0.1" do
+    # Only 127.0.0.1 listens. The dial order puts IPv6 first whatever order
+    # the real resolver answers in (on this FreeBSD jail it answers 127.0.0.1
+    # first), so ::1, where localhost has it, is tried and refused before
+    # 127.0.0.1 connects.
     assert {:ok, addrs} = Node.resolve_host(~c"localhost", 5000)
     assert @lo4 in addrs, "localhost has no 127.0.0.1 here"
-    expected = Enum.take_while(addrs, &(&1 != @lo4)) ++ [@lo4]
+    assert Enum.sort(addrs) |> Enum.uniq() |> Enum.all?(&(&1 in [@lo4, @lo6])), "localhost is more than the loopbacks here"
+    expected = if @lo6 in addrs, do: [@lo6, @lo4], else: [@lo4]
 
     {:ok, l} = :gen_tcp.listen(0, [{:ip, @lo4} | @raw])
     {:ok, lport} = :inet.port(l)

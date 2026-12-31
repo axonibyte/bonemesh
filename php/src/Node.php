@@ -241,8 +241,8 @@ final class Node
         return "tcp://$host:$port";
     }
 
-    // Dials a peer (§3.1): resolve, then try each address in the resolver's
-    // order, one at a time, all under ONE 5 s deadline that covers the lookup
+    // Dials a peer (§3.1): resolve, then try each address in the dial order
+    // (dialOrder), one at a time, all under ONE 5 s deadline that covers the lookup
     // too (issue #16). Each attempt gets what remains of it.
     //
     // $connect (address, port, seconds) -> [resource|false, errno, errstr] is the
@@ -255,7 +255,7 @@ final class Node
         self::requireSockets();
         $deadline = microtime(true) + self::DIAL_TIMEOUT_S;
         $tried = [];
-        foreach (self::resolve($host, $deadline, $resolver) as $addr) {
+        foreach (self::dialOrder(self::resolve($host, $deadline, $resolver)) as $addr) {
             $left = $deadline - microtime(true);
             if ($left <= 0) {
                 $tried[] = "$addr: the 5 s dial deadline passed";
@@ -275,6 +275,23 @@ final class Node
             return $sock;
         }
         throw new \RuntimeException("connect failed to $host port $port: " . implode('; ', $tried));
+    }
+
+    // The §3.1 dial order, computed from the set alone: duplicates removed, IPv6
+    // first, then IPv4, each group ascending by address bytes. The resolver's own
+    // order is not used (it follows host policy, and not every runtime can
+    // obtain it), so every port dials alike. Addresses differing only in zone
+    // keep their relative order (usort is stable since PHP 8.0).
+    /** @param list<string> $addrs @return list<string> */
+    private static function dialOrder(array $addrs): array
+    {
+        $out = array_values(array_unique($addrs));
+        $key = static function (string $a): string {
+            $packed = (string) @inet_pton(explode('%', $a, 2)[0]);
+            return (strlen($packed) === 4 ? '1' : '0') . $packed;
+        };
+        usort($out, static fn (string $x, string $y): int => strcmp($key($x), $key($y)));
+        return $out;
     }
 
     private static function connectStream(string $addr, int $port, float $seconds): array

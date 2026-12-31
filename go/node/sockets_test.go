@@ -17,6 +17,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -323,24 +324,24 @@ func fixedResolve(addrs ...string) resolveFunc {
 	return func(context.Context, string) ([]string, error) { return addrs, nil }
 }
 
-// The dial tries the resolver's addresses in its order, one at a time, never
-// two at once, and stops at the first that connects.
-func TestDialIsSequentialInResolverOrder(t *testing.T) {
-	f := &fakeConnector{succeed: "[2001:db8::2]:7", hold: 30 * time.Millisecond}
-	c, err := dialWith("peer", 7, time.Second,
-		fixedResolve("2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"), f.connect)
+// The dial order (§3.1) depends only on the set the resolver gave: duplicates
+// removed, IPv6 first, then IPv4, each ascending by address bytes, so
+// 192.0.2.2 comes before 192.0.2.10 where a text sort would not. The same set
+// is in every port's suite, written out rather than shared. The dial tries
+// that order one at a time, never two at once, and stops at the first that
+// connects.
+func TestDialTriesTheSpecOrderOneAtATime(t *testing.T) {
+	f := &fakeConnector{succeed: "192.0.2.10:7", hold: 5 * time.Millisecond}
+	c, err := dialWith("peer", 7, time.Second, fixedResolve(
+		"192.0.2.2", "2001:db8::2", "192.0.2.10", "2001:db8::1", "192.0.2.2", "10.0.0.1", "2001:db8::1", "::1"),
+		f.connect)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
-	want := []string{"[2001:db8::1]:7", "192.0.2.1:7", "[2001:db8::2]:7"}
-	if len(f.tried) != len(want) {
+	want := []string{"[::1]:7", "[2001:db8::1]:7", "[2001:db8::2]:7", "10.0.0.1:7", "192.0.2.2:7", "192.0.2.10:7"}
+	if !slices.Equal(f.tried, want) {
 		t.Fatalf("tried %q, want %q", f.tried, want)
-	}
-	for i := range want {
-		if f.tried[i] != want[i] {
-			t.Fatalf("tried %q, want %q (resolver order, no family grouping)", f.tried, want)
-		}
 	}
 	if m := f.maxIn.Load(); m != 1 {
 		t.Fatalf("%d dial attempts were in flight at once, want 1", m)
