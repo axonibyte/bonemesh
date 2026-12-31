@@ -12,6 +12,7 @@
 use std::ffi::c_int;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -92,16 +93,60 @@ fn gave_up() -> io::Error {
 /// Dials `host:port`: resolves it, then tries each address in the resolver's
 /// order, one at a time, all under one [`DIAL_BUDGET`]. The returned stream is
 /// already [`tune`]d.
-///
-/// Resolution is counted against the budget but cannot be cut short by it: std's
-/// resolver is a blocking getaddrinfo with no timeout.
 pub(crate) fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+    dial_via(host, port, system_resolve)
+}
+
+/// [`dial`] with the resolver supplied, so a resolver that hangs can be tested.
+pub(crate) fn dial_via(host: &str, port: u16, resolve: Resolver) -> io::Result<TcpStream> {
     let start = Instant::now();
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let addrs = resolve_within(host, port, DIAL_BUDGET, resolve)?;
     let budget = DIAL_BUDGET.saturating_sub(start.elapsed());
     let stream = dial_with(&addrs, budget, Instant::now, TcpStream::connect_timeout)?;
     tune(&stream)?;
     Ok(stream)
+}
+
+/// A name resolver: `host`'s addresses, with `port`, in the resolver's order.
+pub(crate) type Resolver = fn(&str, u16) -> io::Result<Vec<SocketAddr>>;
+
+/// The system resolver: std's blocking getaddrinfo, which has no timeout.
+fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+/// Resolves `host` for a dial, giving up with `TimedOut` once `budget` passes.
+///
+/// A literal address is that one address and never reaches `resolve` (D29). A
+/// name is looked up by `resolve` on a thread of its own, because getaddrinfo
+/// cannot be interrupted: the dial waits for the answer only as long as the
+/// budget allows, and a lookup that outlives it is abandoned. Its thread finishes
+/// whenever the resolver finally answers (or never, if it never does), and its
+/// result goes nowhere. `resolve` is a seam for the suite.
+pub(crate) fn resolve_within(
+    host: &str,
+    port: u16,
+    budget: Duration,
+    resolve: Resolver,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let name = host.to_owned();
+    std::thread::Builder::new().name("bonemesh-resolve".into()).spawn(move || {
+        // The dial may have given up and dropped the receiver; nothing to tell.
+        let _ = tx.send(resolve(&name, port));
+    })?;
+    match rx.recv_timeout(budget) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("dial deadline passed resolving {host}")))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(io::Error::new(io::ErrorKind::Other, format!("resolving {host}: the lookup thread died")))
+        }
+    }
 }
 
 /// The address loop of [`dial`], with the clock and the per-address connector
@@ -476,6 +521,45 @@ pub(crate) mod tests {
         let s = dial("127.0.0.1", l.local_addr().unwrap().port()).unwrap();
         assert!(opt_on(&s, k::IPPROTO_TCP, k::TCP_NODELAY), "dialed socket has TCP_NODELAY off");
         assert!(!opt_on(&s, k::SOL_SOCKET, k::SO_KEEPALIVE), "dialed socket has SO_KEEPALIVE on");
+    }
+
+    // A resolver that never answers: the dial's one deadline covers resolution,
+    // so the lookup is abandoned at the budget and the dial fails TimedOut, not
+    // whenever (if ever) getaddrinfo returns. Real time, at the real budget:
+    // the spec's 5 s, within 10 %.
+    #[test]
+    fn a_resolver_that_never_answers_ends_the_dial_at_its_deadline() {
+        fn never(_: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
+            loop {
+                std::thread::park();
+            }
+        }
+        // The dial runs on a thread the test waits on with its own bound, so a
+        // dial that does hang fails here with a message instead of hanging the
+        // suite.
+        let spec = Duration::from_secs(5);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(dial_via("peer.test", 7000, never));
+        });
+        let r = rx.recv_timeout(spec * 2).expect("a resolver that never answers held the dial past 10 s");
+        let took = start.elapsed();
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(took >= spec * 9 / 10 && took <= spec * 11 / 10, "the dial ended after {took:?}, not at 5 s");
+    }
+
+    // A resolver that answers inside the budget is used, and a literal address
+    // is that address without a lookup.
+    #[test]
+    fn resolve_within_returns_the_resolvers_answer_and_skips_it_for_a_literal() {
+        fn one(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+            assert_eq!(host, "peer.test", "a literal reached the resolver");
+            Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), port)])
+        }
+        assert_eq!(resolve_within("peer.test", 9, DIAL_BUDGET, one).unwrap(), vec!["192.0.2.7:9".parse().unwrap()]);
+        let literal = resolve_within("2001:db8::5", 9, DIAL_BUDGET, one).unwrap();
+        assert_eq!(literal, vec!["[2001:db8::5]:9".parse().unwrap()]);
     }
 
     #[test]
