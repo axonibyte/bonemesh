@@ -93,16 +93,116 @@ final class Node
         return $handed;
     }
 
+    // Starts a node listening on $port (protocol.md §3.1). $cfg['listenHost'] is
+    // the address to bind; unset means `::` with IPV6_V6ONLY cleared, so one
+    // socket takes IPv6 and IPv4 (v4-mapped) peers alike. Only when it is unset
+    // and the host has no IPv6 does the node bind 0.0.0.0 instead; an address the
+    // caller set is bound as given or the start fails.
     public static function start(array $cfg, int $port): self
     {
         $node = new self($cfg);
-        $server = @stream_socket_server("tcp://0.0.0.0:$port", $errno, $errstr);
-        if ($server === false) {
-            throw new \RuntimeException("listen failed: $errstr ($errno)");
-        }
+        $server = self::listen($cfg['listenHost'] ?? null, $port, [self::class, 'bindListener']);
         stream_set_blocking($server, false);
         $node->server = $server;
         return $node;
+    }
+
+    // §3.1's fixed socket behavior. Every value is set explicitly rather than
+    // inherited from PHP's defaults (backlog 32, V6ONLY left to the OS, which on
+    // FreeBSD is on), so a peer cannot tell this node's language from its sockets.
+    private const LISTEN_BACKLOG = 65535;
+    private const DIAL_TIMEOUT_S = 5.0;
+
+    // errno values meaning "this host has no IPv6" when binding `::`
+    // (EAFNOSUPPORT, EADDRNOTAVAIL). PHP without ext/sockets exposes no errno
+    // constants, so they are spelled per OS family.
+    private const NO_IPV6_ERRNO = [
+        'Linux' => [97, 99],
+        'BSD' => [47, 49],
+        'Darwin' => [47, 49],
+    ];
+
+    // The listen decision, with the bind itself behind $bind (host, port) ->
+    // [resource|false, errno, errstr] so the fallback rule is testable without a
+    // host that lacks IPv6.
+    /** @return resource */
+    private static function listen(?string $host, int $port, callable $bind)
+    {
+        $tried = $host ?? '::';
+        [$sock, $errno, $errstr] = $bind($tried, $port);
+        if ($sock === false && $host === null && self::lacksIpv6((int) $errno, (string) $errstr)) {
+            $tried = '0.0.0.0';
+            [$sock, $errno, $errstr] = $bind($tried, $port);
+        }
+        if ($sock === false) {
+            throw new \RuntimeException("listen failed on $tried port $port: $errstr ($errno)");
+        }
+        return $sock;
+    }
+
+    // Whether a failed bind of `::` means the host has no IPv6. Two shapes reach
+    // here. A kernel that can make an IPv6 socket but has no usable address fails
+    // the bind with EADDRNOTAVAIL (or EAFNOSUPPORT). A kernel that cannot make an
+    // IPv6 socket at all never gets that far: PHP's resolver probes
+    // socket(AF_INET6) once, and when it fails resolves IPv4 only, so the literal
+    // `::` fails to resolve and the error arrives with errno 0 and PHP's own
+    // "getaddrinfo for :: failed" text (main/network.c). A numeric `::` cannot
+    // otherwise fail to resolve, so that text names exactly the missing-IPv6 case.
+    private static function lacksIpv6(int $errno, string $errstr): bool
+    {
+        if ($errno === 0) {
+            return str_contains($errstr, 'getaddrinfo for :: failed');
+        }
+        return in_array($errno, self::NO_IPV6_ERRNO[PHP_OS_FAMILY] ?? [], true);
+    }
+
+    // Binds and listens with §3.1's options. ipv6_v6only is cleared for every
+    // host: PHP applies it only to an IPv6 socket, so it is inert on an IPv4 one.
+    // tcp_nodelay on the listening context is what PHP's accept reads to set
+    // TCP_NODELAY on each accepted socket (main/streams/xp_socket.c). SO_REUSEADDR
+    // has no context option because PHP sets it on every stream bind, before the
+    // bind, unconditionally (main/network.c) -- which is what §3.1 requires.
+    // SO_KEEPALIVE is left at the kernel's default, off, because PHP's stream
+    // layer offers no way to set it; clearing it explicitly would need
+    // ext/sockets (socket_import_stream + socket_set_option).
+    private static function bindListener(string $host, int $port): array
+    {
+        $ctx = stream_context_create(['socket' => [
+            'ipv6_v6only' => false,
+            'backlog' => self::LISTEN_BACKLOG,
+            'tcp_nodelay' => true,
+        ]]);
+        $sock = @stream_socket_server(self::tcpAddress($host, $port), $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
+        return [$sock, $errno, $errstr];
+    }
+
+    // tcp://host:port, with an IPv6 literal bracketed (given bare or already in
+    // brackets), as PHP's address parser requires.
+    private static function tcpAddress(string $host, int $port): string
+    {
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $host = substr($host, 1, -1);
+        }
+        if (str_contains($host, ':')) {
+            $host = "[$host]";
+        }
+        return "tcp://$host:$port";
+    }
+
+    // Dials a peer (§3.1). PHP's connect already follows the dial rule: it
+    // resolves the host, tries each address in the resolver's order one at a time,
+    // and gives each attempt what remains of the one timeout rather than a fresh
+    // one (main/network.c, php_network_connect_socket_to_host). The resolve itself
+    // runs before that clock starts and PHP offers no way to bound it.
+    /** @return resource */
+    private static function dial(string $host, int $port)
+    {
+        $ctx = stream_context_create(['socket' => ['tcp_nodelay' => true]]);
+        $sock = @stream_socket_client(self::tcpAddress($host, $port), $errno, $errstr, self::DIAL_TIMEOUT_S, STREAM_CLIENT_CONNECT, $ctx);
+        if ($sock === false) {
+            throw new \RuntimeException("connect failed: $errstr ($errno)");
+        }
+        return $sock;
     }
 
     public function port(): int
@@ -118,10 +218,7 @@ final class Node
 
     public function connect(string $host, int $port): string
     {
-        $sock = @stream_socket_client("tcp://$host:$port", $errno, $errstr, 5.0);
-        if ($sock === false) {
-            throw new \RuntimeException("connect failed: $errstr ($errno)");
-        }
+        $sock = self::dial($host, $port);
         $hs = Handshake::initiator($this->cfg['mesh'], $this->cfg['rootPublic'], self::now(), $this->cfg['cert'], $this->cfg['idPrivate']);
         self::writeAll($sock, $hs->writeMessage1());
         $m2 = self::readFrameBlocking($sock, Frame::HANDSHAKE_CAP);

@@ -34,3 +34,8 @@ The neutral driver is [`../interop/drivers/php.sh`](../interop/drivers/php.sh)
 `onAck` callbacks (drive the loop with `serve`). The worked example, alongside
 the other five languages, is in
 [`../docs/user-guide.md`](../docs/user-guide.md) §5.
+
+`Node::start($config, $port)` binds `$config['listenHost']` if set, and
+otherwise `::` with `IPV6_V6ONLY` cleared, falling back to `0.0.0.0` only on a
+host without IPv6 ([`../spec/protocol.md`](../spec/protocol.md) §3.1). The
+interop driver's `--listen-host H` sets it on `listen`, `connect` and `mesh`.

@@ -96,7 +96,7 @@ switch ($mode) {
         break;
 
     default:
-        fwrite(STDERR, "usage: interop_node <keygen|listen|connect|mesh> [--flag value ...]\n");
+        fwrite(STDERR, "usage: interop_node <keygen|listen|connect|mesh> [--flag value ...] [--listen-host H]\n");
         exit(2);
 }
 
@@ -119,16 +119,23 @@ function dump_sessions(Node $node, array $f): void
     }
 }
 
+// config builds the node's config from the shared flags. --listen-host (optional,
+// on every subcommand that starts a listener: listen, connect, mesh) sets the
+// address the node binds; absent, the node takes protocol.md 3.1's default.
 function config(array $f): array
 {
     $cert = json_decode(file_get_contents($f['cert']), true);
-    return [
+    $cfg = [
         'label' => $cert['label'],
         'mesh' => $f['mesh'],
         'rootPublic' => base64_decode(trim(file_get_contents($f['root-pub'])), true),
         'cert' => $cert,
         'idPrivate' => base64_decode(trim(file_get_contents($f['id-priv'])), true),
     ];
+    if (isset($f['listen-host'])) {
+        $cfg['listenHost'] = $f['listen-host'];
+    }
+    return $cfg;
 }
 
 function parse_flags(array $args): array
