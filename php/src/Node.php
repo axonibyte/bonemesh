@@ -114,12 +114,13 @@ final class Node
     private const DIAL_TIMEOUT_S = 5.0;
 
     // errno values meaning "this host has no IPv6" when binding `::`
-    // (EAFNOSUPPORT, EADDRNOTAVAIL). PHP without ext/sockets exposes no errno
-    // constants, so they are spelled per OS family.
+    // (EAFNOSUPPORT, EADDRNOTAVAIL, EPROTONOSUPPORT, spec/protocol.md 3.1). PHP
+    // without ext/sockets exposes no errno constants, so they are spelled per OS
+    // family.
     private const NO_IPV6_ERRNO = [
-        'Linux' => [97, 99],
-        'BSD' => [47, 49],
-        'Darwin' => [47, 49],
+        'Linux' => [97, 99, 93],
+        'BSD' => [47, 49, 43],
+        'Darwin' => [47, 49, 43],
     ];
 
     // The listen decision, with the bind itself behind $bind (host, port) ->

@@ -63,9 +63,9 @@ function sk_host_has_ipv6(): bool
 function sk_errno(string $name): int
 {
     $t = [
-        'Linux' => ['EAFNOSUPPORT' => 97, 'EADDRNOTAVAIL' => 99, 'EADDRINUSE' => 98],
-        'BSD' => ['EAFNOSUPPORT' => 47, 'EADDRNOTAVAIL' => 49, 'EADDRINUSE' => 48],
-        'Darwin' => ['EAFNOSUPPORT' => 47, 'EADDRNOTAVAIL' => 49, 'EADDRINUSE' => 48],
+        'Linux' => ['EAFNOSUPPORT' => 97, 'EADDRNOTAVAIL' => 99, 'EPROTONOSUPPORT' => 93, 'EADDRINUSE' => 98],
+        'BSD' => ['EAFNOSUPPORT' => 47, 'EADDRNOTAVAIL' => 49, 'EPROTONOSUPPORT' => 43, 'EADDRINUSE' => 48],
+        'Darwin' => ['EAFNOSUPPORT' => 47, 'EADDRNOTAVAIL' => 49, 'EPROTONOSUPPORT' => 43, 'EADDRINUSE' => 48],
     ];
     if (!isset($t[PHP_OS_FAMILY])) {
         throw new \Exception('no errno table for ' . PHP_OS_FAMILY);
@@ -96,7 +96,7 @@ test('socket: an unset listen host binds :: first, and only that when it works',
 });
 
 test('socket: an unset listen host falls back to 0.0.0.0 when the host has no IPv6', function () {
-    foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [0, SK_NO_V6_TEXT]] as $why) {
+    foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT]] as $why) {
         $calls = [];
         sk_static('listen', [null, 0, sk_binder(['::' => $why], $calls)]);
         assertEq(['::', '0.0.0.0'], $calls, "after errno {$why[0]}");
@@ -114,7 +114,7 @@ test('socket: an unset listen host does not fall back on any other bind error', 
 
 test('socket: an explicit listen host never falls back', function () {
     foreach (['::', '127.0.0.1', '::1'] as $host) {
-        foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [0, SK_NO_V6_TEXT]] as $why) {
+        foreach ([[sk_errno('EAFNOSUPPORT'), 'x'], [sk_errno('EADDRNOTAVAIL'), 'x'], [sk_errno('EPROTONOSUPPORT'), 'x'], [0, SK_NO_V6_TEXT]] as $why) {
             $calls = [];
             $bind = sk_binder([$host => $why], $calls);
             assertThrows(fn () => sk_static('listen', [$host, 0, $bind]), "$host should fail");
