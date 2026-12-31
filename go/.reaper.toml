@@ -9,18 +9,37 @@ guests = ["ubuntu-26.04"]
 exec = "container"
 
 [build]
-# golang:1.26-bookworm, pinned by manifest-list digest. GOTOOLCHAIN=local keeps
-# the build hermetic; GOFLAGS=-mod=vendor builds from the committed vendor/ tree
-# so no module download is needed in the sandbox.
-image = "docker.io/library/golang@sha256:9fdc884aacc3bec89b20ffc69f4bb369c78210e3e4f600387b5128b12c199f81"
-cmd = "GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOCACHE=\"$REAPER_CACHE_GO\" go build ./..."
+# golang:1.26.8-trixie, pinned by manifest-list digest: the same Go 1.26.8 as the
+# bookworm image this replaced; trixie because the Windows test step below needs
+# Wine 10. Go's Windows runtime imports bcryptprimitives.dll (ProcessPrng), which
+# bookworm's Wine 8.0 does not provide, so no Windows test binary could start.
+# GOTOOLCHAIN=local keeps the build hermetic; GOFLAGS=-mod=vendor builds from the
+# committed vendor/ tree so no module download is needed in the sandbox.
+#
+# The build also cross-compiles every test binary for windows/amd64, so a
+# Windows-only compile error fails here, before any test runs. That part is
+# compile-only; the run step below is what executes them.
+image = "docker.io/library/golang@sha256:aae9c439b447d24c93ee483408992857cf39a3fb6ab7fe53affc65d834891fa8"
+cmd = "set -e; export GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOCACHE=\"$REAPER_CACHE_GO\"; go build ./...; GOOS=windows GOARCH=amd64 go build ./...; GOOS=windows GOARCH=amd64 go test -c -o \"$(mktemp -d)/\" ./..."
 cache = ["go"]
 
 [run]
 # No pipe into tee: /bin/sh may be dash (no pipefail, no PIPESTATUS), and the
 # suite's exit status is the whole point. Redirect to a file, capture the real
 # status, echo the log for the live view, then re-raise the status.
-cmd = "GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOCACHE=\"$REAPER_CACHE_GO\" go test ./... > \"$REAPER_OUT\"/gotest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/gotest.log; exit $s"
+#
+# Then the same suite as Windows programs under Wine (Debian trixie's Wine 10,
+# 64-bit loader; the /usr/bin/wine wrapper wants a 32-bit Wine that is not
+# installed). This container does not keep what [build] installed, so Wine is
+# installed here. Each package with tests is compiled with GOOS=windows into its
+# own .test.exe and run from its package directory, as `go test` would; Go
+# binaries are static, so no runtime DLLs are needed. A package that fails to
+# compile or whose binary fails counts as a failure, and the counts of packages
+# and of passing and failing tests are printed so a run that silently executed
+# nothing would show. Wine runs Winsock over Linux sockets: it proves the Windows
+# build of the socket code and Windows' IPV6_V6ONLY-on default, but not a real
+# Windows kernel's quirks. Both suites always run; the step fails if either does.
+cmd = "export GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOCACHE=\"$REAPER_CACHE_GO\"; go test ./... > \"$REAPER_OUT\"/gotest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/gotest.log; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 >/dev/null; W=/usr/lib/wine/wine64; WINEDEBUG=-all $W wineboot --init >/dev/null 2>&1; B=$(mktemp -d); w=0; n=0; { for pd in $(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}={{.Dir}}{{end}}' ./...); do n=$((n+1)); p=${pd%%=*}; d=${pd#*=}; echo \"=== windows: $p\"; if GOOS=windows GOARCH=amd64 go test -c -o \"$B/$n.test.exe\" \"$p\"; then (cd \"$d\" && WINEDEBUG=-all $W \"$B/$n.test.exe\" -test.v -test.timeout=10m) || { echo \"FAIL (windows) $p\"; w=1; }; else echo \"FAIL (windows compile) $p\"; w=1; fi; done; } > \"$REAPER_OUT\"/winetest.log 2>&1; cat \"$REAPER_OUT\"/winetest.log; echo \"windows: $n packages, $(grep -c -- '^--- PASS' \"$REAPER_OUT\"/winetest.log) top-level tests passed, $(grep -c -- '--- FAIL' \"$REAPER_OUT\"/winetest.log) failed\"; [ $n -gt 0 ] || w=1; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [sync]
 # The prebuilt driver binary is a local artifact, not a source input.
