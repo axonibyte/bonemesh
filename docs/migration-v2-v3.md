@@ -85,6 +85,42 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   Within a single version there is no such caveat: the 49-cell interop matrix sends
   96 KB in every pair.
 
+## Notes for the next release (unreleased)
+
+- **Nothing on the wire changed.** These are §3.1 socket parity fixes.
+
+- **A listen host is a literal IP address in every port.** `protocol.md` §3.1
+  now says so: dotted-decimal IPv4 (four parts, no leading zeros) or IPv6
+  text, with no brackets, no zone, and not IPv4-mapped. A name, or anything
+  else, is refused before a socket is made, with an error naming the listen
+  host as not a literal IP address. Before, Elixir refused a name, Rust bound
+  its first getaddrinfo answer, Go and Python bound a resolved address, and
+  the others passed it to their runtime. The empty string now means unset
+  everywhere (Go and JS already treated it so). If you set a listen host to a
+  name, set it to the address you mean.
+
+- **Every port dials a name's addresses in one fixed order.** `protocol.md`
+  §3.1 no longer says "the resolver's order": that order follows host policy
+  (`/etc/gai.conf`, `ip6addrctl`), and Go's pure-Go resolver and Java's
+  `InetAddress` each reorder it their own way, so the ports dialed
+  differently. Each port now orders the answers itself, from the set alone:
+  duplicates removed, IPv6 addresses first, then IPv4, each group ascending by
+  address bytes. A literal address is still dialed as the one address. A peer
+  address names one node, so nothing is lost by not following DNS
+  round-robin. Elixir now asks for both families in one `getaddrinfo` call
+  (OTP's `:net.getaddrinfo/1`) where it made one call per family.
+
+- **Go requests a backlog of 65535 on every platform.** Go's `net` package
+  takes no backlog, so it asked for 128 where it could not read the host
+  maximum, and `SOMAXCONN` on Windows. The listener is now built through
+  syscalls (`listen(fd, 65535)`) and wrapped with `net.FileListener`, with no
+  new dependency.
+
+- **Known limits.** On Windows, Go releases the original listener handle with
+  `CloseHandle` rather than `closesocket` once `net.FileListener` holds its
+  duplicate. Wine runs Winsock over Linux sockets, so Windows-only kernel
+  quirks are not covered by the Rust Windows run.
+
 ## Notes for 3.5.0
 
 - **Nothing on the wire changed.** `v` stays 3, no pinned vector moves, and a
