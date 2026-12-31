@@ -34,11 +34,13 @@ fn config(root_priv: &[u8; 32], root_pub: &[u8], label: &str) -> Config {
     }
 }
 
-// dir -> set of (th, key) seen at epoch 0.
+// dir -> set of (th, key) seen at epoch 0. Only a finished line counts: the file
+// is read while the nodes may still be writing it, and an unterminated last line
+// may be a record still on its way.
 fn parse(path: &str) -> std::collections::HashMap<String, Vec<(String, String)>> {
     let mut out: std::collections::HashMap<String, Vec<(String, String)>> = Default::default();
     let raw = std::fs::read_to_string(path).unwrap_or_default();
-    for ln in raw.lines() {
+    for ln in raw.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')) {
         let f: Vec<&str> = ln.split_whitespace().collect();
         if f.len() != 3 || !f[0].ends_with("_TRAFFIC_0") {
             continue;
@@ -63,17 +65,31 @@ fn keylog_emits_agreeing_directional_keys() {
     let beta = Node::start(config(&root_priv, &root_pub, "beta"), 0).unwrap();
     alpha.connect("127.0.0.1", beta.port()).unwrap();
 
-    // Wait for both ends to write their epoch-0 entries (4 lines total).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let n = std::fs::read_to_string(&path).unwrap_or_default().lines().count();
-        if n >= 4 {
-            break;
-        }
+    // Wait for exactly what is asserted below: two well-formed epoch-0 entries in
+    // each direction. This used to wait for four lines, under a 5 s cap, and then
+    // assert regardless (#25). Four lines is not that: a record caught half
+    // written ends in a partial line that counts but does not parse, and under
+    // load the responder, which verifies the initiator's last message after
+    // `connect` has already returned, could miss the cap -- both then failed as
+    // "both ends should have written it" rather than as what they were. The
+    // deadline only bounds a broken node: the loop leaves as soon as the entries
+    // are there, and a miss now says that it timed out and what it saw.
+    let complete = |m: &std::collections::HashMap<String, Vec<(String, String)>>| {
+        ["I2R", "R2I"].iter().all(|d| m.get(*d).is_some_and(|e| e.len() >= 2))
+    };
+    let wait = Duration::from_secs(30);
+    let deadline = Instant::now() + wait;
+    let mut by_dir = parse(&path);
+    while !complete(&by_dir) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {wait:?} waiting for both ends' epoch-0 entries; the file holds:\n{}",
+            std::fs::read_to_string(&path).unwrap_or_default()
+        );
         std::thread::sleep(Duration::from_millis(50));
+        by_dir = parse(&path);
     }
 
-    let by_dir = parse(&path);
     for dir in ["I2R", "R2I"] {
         let entries = by_dir.get(dir).unwrap_or_else(|| panic!("no {dir} entries"));
         assert!(entries.len() >= 2, "{dir}: both ends should have written it, got {}", entries.len());

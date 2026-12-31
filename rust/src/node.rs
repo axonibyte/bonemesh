@@ -1102,22 +1102,24 @@ fn write_keylog(inner: &Arc<Inner>, epoch: i64, i2r: &[u8], r2i: &[u8], h: &[u8]
         return;
     }
     let th = to_hex(h);
+    // The whole record is formatted first and handed to the file in one write.
+    // `write!` straight to a File issues one write(2) per piece of the format --
+    // twelve for this record -- so a reader could see a torn record, and two
+    // nodes sharing the file (each with its own keylog_mu) could interleave
+    // theirs into lines no inspector can parse (#25). One O_APPEND write per
+    // record is what the other six ports do.
+    let record = format!(
+        "BMX3_I2R_TRAFFIC_{epoch} {th} {}\nBMX3_R2I_TRAFFIC_{epoch} {th} {}\n",
+        to_hex(i2r),
+        to_hex(r2i)
+    );
     let _g = inner.keylog_mu.lock().unwrap();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(&inner.tun.keylog_path)
     {
-        let _ = write!(
-            f,
-            "BMX3_I2R_TRAFFIC_{} {} {}\nBMX3_R2I_TRAFFIC_{} {} {}\n",
-            epoch,
-            th,
-            to_hex(i2r),
-            epoch,
-            th,
-            to_hex(r2i)
-        );
+        let _ = f.write_all(record.as_bytes());
     }
     if epoch == 0 {
         eprintln!(
@@ -2443,5 +2445,94 @@ mod socket_tests {
         assert_eq!(link_stream_opts(&beta, "alpha"), (true, false), "accepted socket: (TCP_NODELAY, SO_KEEPALIVE)");
         alpha.kill();
         beta.kill();
+    }
+}
+
+#[cfg(test)]
+mod keylog_tests {
+    //! #25: a keylog record reaches the file whole. Nodes in one process each
+    //! hold their own keylog_mu, so nothing but the write itself keeps one
+    //! node's record from landing inside another's -- tests/keylog_test.rs runs
+    //! two such nodes against one file.
+    //!
+    //! What this does NOT prove: that a reader can never observe a record half
+    //! written. A single write(2) is not promised atomic against a concurrent
+    //! read by POSIX; tests/keylog_test.rs therefore waits for the entries it
+    //! asserts rather than for a line count.
+    use super::*;
+    use std::sync::Barrier;
+
+    fn logging_to(path: &str) -> Arc<Inner> {
+        Arc::new(Inner {
+            config: Config {
+                label: "self".into(),
+                mesh: "m".into(),
+                root_public: vec![],
+                cert: Value::Null,
+                id_private: [0u8; 32],
+                listen_host: None,
+            },
+            tun: Tunables { keylog_path: path.into(), ..load_tunables() },
+            links: Mutex::new(HashMap::new()),
+            listeners: Mutex::new(Vec::new()),
+            ack_listeners: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+            table: Mutex::new(routing::Table::new("self")),
+            dedup: Mutex::new(routing::Dedup::new(16)),
+            reassembler: Mutex::new(chunk::Reassembler::new()),
+            keylog_mu: Mutex::new(()),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn nodes_sharing_a_keylog_never_tear_each_others_records() {
+        const WRITERS: u8 = 4;
+        const RECORDS: usize = 200;
+        let dir = std::env::temp_dir().join(format!("bonemesh-keylog-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.log").to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+
+        let start = Arc::new(Barrier::new(WRITERS as usize));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let inner = logging_to(&path);
+                let start = start.clone();
+                thread::spawn(move || {
+                    start.wait();
+                    // Epochs from 1: epoch 0 prints the per-session warning.
+                    for r in 0..RECORDS {
+                        write_keylog(&inner, 1 + r as i64, &[w; 32], &[w + 100; 32], &[w; 32]);
+                    }
+                })
+            })
+            .collect();
+        for t in writers {
+            t.join().unwrap();
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = raw.lines().collect();
+        let torn: Vec<&&str> = lines
+            .iter()
+            .filter(|ln| {
+                let f: Vec<&str> = ln.split(' ').collect();
+                !(f.len() == 3
+                    && (f[0].starts_with("BMX3_I2R_TRAFFIC_") || f[0].starts_with("BMX3_R2I_TRAFFIC_"))
+                    && f[0][17..].parse::<u32>().is_ok()
+                    && f[1].len() == 64
+                    && f[2].len() == 64)
+            })
+            .collect();
+        assert!(torn.is_empty(), "{} torn lines, first: {:?}", torn.len(), torn[0]);
+        assert_eq!(lines.len(), 2 * RECORDS * WRITERS as usize, "a record went missing");
+        // Each writer's two directions stayed together, in order.
+        for pair in lines.chunks(2) {
+            let (a, b): (Vec<&str>, Vec<&str>) = (pair[0].split(' ').collect(), pair[1].split(' ').collect());
+            assert!(a[0].starts_with("BMX3_I2R_") && b[0].starts_with("BMX3_R2I_"), "a record was split: {pair:?}");
+            assert_eq!(a[1], b[1], "a record's two lines came from different writers: {pair:?}");
+        }
     }
 }
