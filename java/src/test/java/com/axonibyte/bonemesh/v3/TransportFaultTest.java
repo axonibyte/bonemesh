@@ -11,13 +11,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.util.Arrays;
 import java.util.Map;
 
 import org.json.JSONObject;
@@ -230,6 +236,50 @@ public final class TransportFaultTest {
           "the link survived but its frames no longer open on the peer side");
       assertEquals("idle", echoed.optString("reason"),
           "the peer read a different frame than the one just written: " + echoed);
+    } finally {
+      node.kill();
+    }
+  }
+
+  /**
+   * D7: a peer that never sends a newline cannot make the node read without
+   * bound while it waits for handshake message 1. The node must give up on the
+   * connection once the line passes {@link FrameCodec#HANDSHAKE_CAP}, so the raw
+   * dialer sees the socket close rather than a node that keeps reading.
+   *
+   * <p>This proves the handshake reader's bound only; the transport reader's is
+   * {@code FrameCodecTest.readFrameStopsAtTheCapWithoutANewline}.
+   */
+  @Test
+  void aHandshakeLineWithNoNewlineIsCutOffAtTheCap() throws Exception {
+    Node node = bareNode();
+    try(Socket s = new Socket("127.0.0.1", node.port())) {
+      s.setSoTimeout(TIMEOUT_MILLIS);
+      OutputStream out = s.getOutputStream();
+      byte[] chunk = new byte[4096];
+      Arrays.fill(chunk, (byte) 'A');
+      long limit = 4L * FrameCodec.HANDSHAKE_CAP;
+      long written = 0;
+      try {
+        while(written < limit) {
+          out.write(chunk);
+          written += chunk.length;
+        }
+        out.flush();
+      } catch(IOException closedUnderUs) {
+        // the node closed while we were still writing: the outcome wanted
+      }
+      int b;
+      try {
+        b = s.getInputStream().read();
+      } catch(SocketTimeoutException stillOpen) {
+        fail("node still reading after " + written + " bytes with no newline (cap "
+            + FrameCodec.HANDSHAKE_CAP + ")");
+        return;
+      } catch(SocketException reset) {
+        b = -1;
+      }
+      assertEquals(-1, b, "node answered a handshake line with no newline");
     } finally {
       node.kill();
     }

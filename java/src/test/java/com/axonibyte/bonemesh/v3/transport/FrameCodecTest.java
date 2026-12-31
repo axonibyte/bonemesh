@@ -9,8 +9,10 @@ package com.axonibyte.bonemesh.v3.transport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 import org.junit.jupiter.api.Test;
@@ -113,6 +115,30 @@ public class FrameCodecTest {
     byte[] raw = lineOfLength(cap);
     FrameCodec.Verdict v = FrameCodec.classify(raw, cap);
     assertTrue(v.accepted(), "frame at exactly the cap should accept, got " + v.reason());
+  }
+
+  /**
+   * D7: the stream reader is bounded before a newline arrives, not only once a
+   * whole line is in hand. A peer sending bytes forever with no newline must be
+   * refused as oversize after at most cap bytes; a reader that grew its buffer
+   * instead reads until the stream ends (here, at the test's own backstop).
+   */
+  @Test void readFrameStopsAtTheCapWithoutANewline() {
+    final long backstop = 16L * FrameCodec.TRANSPORT_CAP;
+    final long[] consumed = {0};
+    InputStream endless = new InputStream() {
+      @Override public int read() {
+        if(consumed[0] >= backstop) return -1;
+        consumed[0]++;
+        return 'A';
+      }
+    };
+    FrameCodec.FrameException e = assertThrows(FrameCodec.FrameException.class,
+        () -> FrameCodec.readFrame(endless, FrameCodec.TRANSPORT_CAP),
+        "a frame with no newline was not refused");
+    assertEquals("oversize", e.getMessage());
+    assertTrue(consumed[0] <= FrameCodec.TRANSPORT_CAP + 1,
+        "read " + consumed[0] + " bytes before refusing (cap " + FrameCodec.TRANSPORT_CAP + ")");
   }
 
   // {"p":"AAA..."} padded so total length including the newline equals n.
