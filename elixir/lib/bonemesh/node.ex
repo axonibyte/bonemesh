@@ -23,6 +23,13 @@ defmodule Bonemesh.Node do
   @doc """
   Starts a node. `opts` requires :label, :mesh, :root_public, :cert,
   :id_public, :id_private; :port defaults to 0 (ephemeral).
+
+  :listen_host is the literal address to listen on, as a string, charlist or
+  address tuple (protocol.md §3.1). Unset, the node listens on `::` with
+  IPV6_V6ONLY off, so one socket takes IPv6 and IPv4 peers, and falls back to
+  `0.0.0.0` only if the host has no IPv6. An address given here is bound as
+  given or the start fails with `{:error, {:listen, reason}}`; it never falls
+  back.
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -129,8 +136,14 @@ defmodule Bonemesh.Node do
 
   @impl true
   def init(opts) do
+    case open_listener(Keyword.get(opts, :port, 0), Keyword.get(opts, :listen_host)) do
+      {:ok, listen} -> init_listening(opts, listen)
+      {:error, reason} -> {:stop, {:listen, reason}}
+    end
+  end
+
+  defp init_listening(opts, listen) do
     label = Keyword.fetch!(opts, :label)
-    {:ok, listen} = :gen_tcp.listen(Keyword.get(opts, :port, 0), tcp_opts())
     {:ok, port} = :inet.port(listen)
 
     state = %{
@@ -1086,9 +1099,7 @@ defmodule Bonemesh.Node do
   end
 
   defp dial(host, port, s) do
-    host = dial_address(host)
-
-    with {:ok, socket} <- :gen_tcp.connect(host, port, tcp_opts(), 5000) do
+    with {:ok, socket} <- dial_socket(host, port) do
       now = System.system_time(:second)
       hs = Handshake.initiator(s.mesh, s.root_public, now, s.cert, s.id_public, s.id_private)
       {m1, hs} = Handshake.write_message1(hs)
@@ -1129,14 +1140,24 @@ defmodule Bonemesh.Node do
   defp accept_loop(listen, node, config) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
-        handler = spawn(fn ->
-          receive do
-            :go -> respond(socket, node, config)
-          end
-        end)
+        # protocol.md §3.1: set on the accepted socket itself, not left to whatever
+        # it inherits from the listener. A peer that has already gone makes this
+        # fail; that socket is dropped and the loop keeps accepting.
+        case :inet.setopts(socket, stream_opts()) do
+          :ok ->
+            handler = spawn(fn ->
+              receive do
+                :go -> respond(socket, node, config)
+              end
+            end)
 
-        :ok = :gen_tcp.controlling_process(socket, handler)
-        Kernel.send(handler, :go)
+            :ok = :gen_tcp.controlling_process(socket, handler)
+            Kernel.send(handler, :go)
+
+          {:error, _} ->
+            :gen_tcp.close(socket)
+        end
+
         accept_loop(listen, node, config)
 
       {:error, :closed} ->
@@ -1179,6 +1200,140 @@ defmodule Bonemesh.Node do
 
   defp tcp_opts,
     do: [:binary, {:packet, :line}, {:active, false}, {:packet_size, 200_000}, {:buffer, 200_000}]
+
+  # --- Sockets (protocol.md §3.1) ---
+  #
+  # Every option a peer could observe is set explicitly rather than inherited from
+  # the runtime, so an Elixir node's sockets behave like every other port's. Before
+  # 3.1 this port listened on IPv4 only, without SO_REUSEADDR (so a node restarted
+  # on its port failed with :eaddrinuse while an old connection sat in TIME_WAIT,
+  # where every other port rebound), with gen_tcp's backlog of 5, and dialed IPv4
+  # addresses only.
+
+  @any6 {0, 0, 0, 0, 0, 0, 0, 0}
+  @any4 {0, 0, 0, 0}
+  @dial_deadline_ms 5000
+
+  # The errors that mean "this host has no IPv6", for which an unset listen host
+  # falls back from :: to 0.0.0.0: exactly §3.1's three. EPROTONOSUPPORT is what
+  # socket(AF_INET6) returns inside a FreeBSD jail that has no IPv6
+  # (prison_check_af), the same condition by another name; without it a default
+  # node could not start at all in such a jail. Any other error fails the start.
+  @no_ipv6 [:eafnosupport, :eaddrnotavail, :eprotonosupport]
+
+  # Set on every accepted and every dialed socket. Frames are whole lines written
+  # at once, so Nagle only delays them; liveness is the protocol's own probe (§7),
+  # so a kernel keepalive would be a second, runtime-dependent detector.
+  defp stream_opts, do: [{:nodelay, true}, {:keepalive, false}]
+
+  # SO_REUSEADDR is applied before bind by gen_tcp. The kernel caps the backlog at
+  # its own maximum, which is the point: every port asks for 65535 and ends with
+  # the queue the host allows. IPV6_V6ONLY is cleared explicitly because FreeBSD
+  # defaults it on, and a v6-only socket would refuse IPv4 peers.
+  @doc false
+  def listen_opts(ip) when tuple_size(ip) == 8,
+    do: [:inet6, {:ip, ip}, {:ipv6_v6only, false} | common_listen_opts()]
+
+  def listen_opts(ip) when tuple_size(ip) == 4, do: [:inet, {:ip, ip} | common_listen_opts()]
+
+  defp common_listen_opts, do: tcp_opts() ++ [{:reuseaddr, true}, {:backlog, 65_535}]
+
+  defp family_opt(ip) when tuple_size(ip) == 8, do: :inet6
+  defp family_opt(ip) when tuple_size(ip) == 4, do: :inet
+
+  @doc false
+  # Opens the listening socket. `listen_host` nil (unset) is :: with a fallback to
+  # 0.0.0.0 only when the host has no IPv6; any other value is bound as given or
+  # fails. `listen` is a test seam: (port, ip) -> {:ok, socket} | {:error, reason}.
+  def open_listener(port, listen_host, listen \\ &listen_on/2)
+
+  def open_listener(port, nil, listen) do
+    case listen.(port, @any6) do
+      {:error, reason} when reason in @no_ipv6 -> listen.(port, @any4)
+      other -> other
+    end
+  end
+
+  def open_listener(port, host, listen) do
+    case listen_address(host) do
+      {:ok, ip} -> listen.(port, ip)
+      :error -> {:error, {:bad_listen_host, host}}
+    end
+  end
+
+  defp listen_on(port, ip), do: :gen_tcp.listen(port, listen_opts(ip))
+
+  # A listen host is a literal address. A hostname is refused rather than resolved:
+  # which of its addresses to bind would be a choice §3.1 does not make.
+  defp listen_address(ip) when is_tuple(ip) and tuple_size(ip) in [4, 8], do: {:ok, ip}
+
+  defp listen_address(host) when is_binary(host) or is_list(host) do
+    case :inet.parse_strict_address(if is_binary(host), do: String.to_charlist(host), else: host) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> :error
+    end
+  end
+
+  defp listen_address(_), do: :error
+
+  @doc false
+  # Dials `host`: every address it resolves to, in order, one attempt at a time and
+  # never two at once, under one 5 s deadline that covers name
+  # resolution and every attempt. Each attempt may use all that remains of the
+  # deadline; it is not divided between addresses. Returns the first socket that
+  # connects, else the last attempt's error (:timeout once the deadline is spent).
+  #
+  # A literal address is that one address and is never handed to the resolver (D29,
+  # see dial_address/1).
+  #
+  # Order: Erlang has no getaddrinfo(AF_UNSPEC); :inet.getaddrs answers one family
+  # per call. So the IPv6 answers come first, then the IPv4 answers, each family in
+  # the order the resolver gave it. That is the order RFC 6724's default policy
+  # table gives getaddrinfo (IPv6 above IPv4 at equal scope), which is what the
+  # system resolver hands the other ports on a host with the default policy.
+  #
+  # `resolve` and `connect` are test seams with the shapes of
+  # :inet.getaddrs/3 and :gen_tcp.connect/4.
+  def dial_socket(host, port, resolve \\ &:inet.getaddrs/3, connect \\ &:gen_tcp.connect/4) do
+    deadline = now_ms() + @dial_deadline_ms
+
+    case dial_addresses(dial_address(host), deadline, resolve) do
+      {:ok, addrs} -> dial_each(addrs, port, deadline, connect)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp dial_addresses(ip, _deadline, _resolve) when is_tuple(ip), do: {:ok, [ip]}
+
+  defp dial_addresses(name, deadline, resolve) do
+    {addrs, last_error} =
+      Enum.reduce([:inet6, :inet], {[], :nxdomain}, fn family, {acc, err} ->
+        case resolve.(name, family, max(deadline - now_ms(), 0)) do
+          {:ok, found} -> {acc ++ found, err}
+          {:error, reason} -> {acc, reason}
+        end
+      end)
+
+    if addrs == [], do: {:error, last_error}, else: {:ok, addrs}
+  end
+
+  defp dial_each(addrs, port, deadline, connect, last_error \\ :timeout)
+  defp dial_each([], _port, _deadline, _connect, last_error), do: {:error, last_error}
+
+  defp dial_each([ip | rest], port, deadline, connect, _last_error) do
+    case deadline - now_ms() do
+      remaining when remaining <= 0 ->
+        {:error, :timeout}
+
+      remaining ->
+        case connect.(ip, port, [family_opt(ip) | tcp_opts() ++ stream_opts()], remaining) do
+          {:ok, socket} -> {:ok, socket}
+          {:error, reason} -> dial_each(rest, port, deadline, connect, reason)
+        end
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   # Operational knobs (protocol.md §0): local behavior, never part of the wire
   # contract, read once from the environment at node start. Two nodes with

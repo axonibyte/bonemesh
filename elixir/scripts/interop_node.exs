@@ -31,6 +31,11 @@ defmodule InteropNode do
 
     opts = [label: label, mesh: mesh, root_public: root_pub, cert: cert, id_public: id_pub, id_private: id_priv]
 
+    # --listen-host H: the address every mode's own listener binds (protocol.md
+    # §3.1). Absent, the node's default applies: :: dual-stack, 0.0.0.0 on a host
+    # without IPv6.
+    opts = if f["listen-host"], do: [{:listen_host, f["listen-host"]} | opts], else: opts
+
     case mode do
       "listen" ->
         {:ok, node} = Bonemesh.Node.start_link([{:port, String.to_integer(f["port"])} | opts])
