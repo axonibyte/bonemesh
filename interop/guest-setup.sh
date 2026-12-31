@@ -141,4 +141,17 @@ else
   log "WARNING: no uv; skipping the Python venv (the driver health-probe will log the skip)"
 fi
 
+# Every tier picks its listening ports from 34100 to about 37600, and Linux hands
+# out source ports for outgoing connections from 32768-60999 -- the same range.
+# free_port only asks whether something LISTENS on a port, so a port held as the
+# source of an earlier step's outgoing connection reads as free and the next bind
+# fails ("Address already in use"): tier 7 lost its Java node to exactly that on
+# port 34902. Reserving the harness's range takes it out of the kernel's choice
+# for outgoing connections (both families), so a free listener port is bindable.
+# Read back, because a sysctl that silently did not take would leave the flake.
+log "reserving the harness's listen ports from the outgoing-connection range"
+sysctl -w net.ipv4.ip_local_reserved_ports=34000-38999 >/dev/null
+got=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)
+[ "$got" = "34000-38999" ] || { log "FAILED: ip_local_reserved_ports reads '$got', want 34000-38999"; exit 1; }
+
 log "done"
