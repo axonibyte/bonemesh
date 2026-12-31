@@ -122,6 +122,12 @@ case "$impl" in
     (cd spec/conformance && GOTOOLCHAIN=local GOFLAGS=-mod=vendor "$go" test ./...)
     log "tier 3: source-as-data"
     sh interop/check-spec.sh
+    # The interop tiers run in a reaper tenant, not here, but whether they test
+    # the code under test rests on this one helper's rebuild decision (D16). Its
+    # self-test uses stub compilers, so it costs nothing and belongs with the
+    # other whole-repository checks.
+    log "interop: ensure-bin rebuilds a stale helper (D16)"
+    sh interop/ensure-bin.sh --self-test
     ;;
   *)
     echo "test-impl: unknown implementation '$impl'" >&2
