@@ -41,7 +41,9 @@
 // in the spec (or added to code and never documented), a message type the spec
 // gained that an implementation never learned, a message type an implementation
 // EMITS that the spec never listed, a spec'd type with no corpus schema behind it,
-// and a corpus schema the spec does not list.
+// a corpus schema the spec does not list, a close reason §8 defines that an
+// implementation never names (D22), and a field the spec claims for every inner
+// object that the emitted-field allowlist does not give every type (D24).
 //
 // Three of those five run code -> spec, which is the direction decision #24 is
 // about. Before 3.3.0 only the tunable check did, and the consequence is on the
@@ -128,8 +130,8 @@ func main() {
 	security := mustRead(filepath.Join(root, "spec", "security.md"))
 
 	s := extractSpec(protocol, security)
-	fmt.Printf("spec pins: %d literal constants, %d tunables, %d message types\n",
-		len(s.literals), len(s.tunables), len(s.messageTypes))
+	fmt.Printf("spec pins: %d literal constants, %d tunables, %d message types, %d close reasons\n",
+		len(s.literals), len(s.tunables), len(s.messageTypes), len(s.closeReasons))
 
 	failures := 0
 	fail := func(format string, a ...any) {
@@ -192,6 +194,47 @@ func main() {
 		}
 		fmt.Printf("PASS  spec types and the emitted-field allowlist agree in both directions (%d)\n",
 			len(emitTypes))
+	}
+
+	// --- D3. what the spec says EVERY inner object has, vs the allowlist ------
+	// D24: §4 said every inner plaintext object has a `mid` from 3.0.0 until
+	// 3.3.1, false for disco, probe, echo and bye, and nothing read the claim: D2
+	// above compares type NAMES, and tier 12 compares what nodes emit against
+	// emitted.json, which was pinned by hand. So a universal claim in the prose
+	// could contradict both and pass. Here a field the spec says every inner
+	// object has must be on every type's allowlist entry. At least one such
+	// sentence must be found, so a reword cannot silently retire the check.
+	if fieldsByType, err := emittedFieldMap(filepath.Join(root, "spec", "corpus", "emitted.json")); err != nil {
+		fail("corpus emitted.json: %v", err)
+	} else {
+		known := map[string]bool{}
+		for _, fs := range fieldsByType {
+			for _, f := range fs {
+				known[f] = true
+			}
+		}
+		claims := universalFieldClaims(protocol)
+		if len(claims) == 0 {
+			fail("found no sentence in protocol.md stating what every inner plaintext object has; the wording changed and this check stopped reading it")
+		}
+		bad := 0
+		for _, fields := range claims {
+			for _, f := range fields {
+				if !known[f] {
+					continue // a backticked word that is not a field, e.g. a type name
+				}
+				for _, t := range sortedKeys(fieldsByType) {
+					if !contains(fieldsByType[t], f) {
+						fail("protocol.md says every inner plaintext object has `%s`, but corpus emitted.json gives %q no such field", f, t)
+						bad++
+					}
+				}
+			}
+		}
+		if bad == 0 && len(claims) > 0 {
+			fmt.Printf("PASS  the spec's every-inner-object fields are on every emitted type (%d claim(s))\n",
+				len(claims))
+		}
 	}
 
 	// --- per implementation --------------------------------------------------
@@ -282,6 +325,20 @@ func main() {
 			}
 		}
 
+		// E. every close reason §8 defines as sent must be named in the source.
+		//
+		// D22: §8 defined `rekey-failed`, which no port emitted and which
+		// contradicted security.md §6; decision #23 calls a defined-but-unemitted
+		// reason exactly the drift to stop. Like A and C this proves presence, not
+		// use: the quoted token could sit in a comment. It is the spec -> code half
+		// only, because §8 is not exhaustive and a receiver must accept any reason.
+		for _, r := range s.closeReasons {
+			if !strings.Contains(src, `"`+r+`"`) && !strings.Contains(src, `'`+r+`'`) {
+				fail("%-7s never names close reason %q, which protocol.md §8 defines", im.name, r)
+				bad++
+			}
+		}
+
 		if bad == 0 {
 			fmt.Printf("PASS  %-7s agrees with the spec (%d files, %d tunables)\n",
 				im.name, n, len(implTunables))
@@ -315,6 +372,7 @@ type specPins struct {
 	literals     []literal
 	tunables     []string
 	messageTypes []string
+	closeReasons []string // §8's defined reasons a sender emits on a bye
 }
 
 // mustFind runs re against text and returns capture group 1, exiting non-zero if
@@ -476,7 +534,51 @@ func extractSpec(protocol, security string) specPins {
 			len(s.messageTypes), s.messageTypes)
 		os.Exit(1)
 	}
+
+	// protocol.md §8's defined close reasons: the ones a conforming sender puts on
+	// a bye. The sentence ends its list of SENT reasons at "plus", after which it
+	// names `unsupported-version`, which the same sentence says is logged rather
+	// than sent; so only the tokens before "plus" are reasons an implementation
+	// must emit. A backticked token with a dot in it (`security.md`) is a
+	// reference, not a reason, and the token pattern does not match it.
+	reasons := mustFind("§8 defined close reasons", protocol,
+		regexp.MustCompile("(?s)The \\*\\*defined\\*\\* close reasons on the `bye` control \\(§4\\.2\\) are (.*?)\\bplus\\b"))
+	for _, m := range regexp.MustCompile("`([a-z]+(?:-[a-z]+)*)`").FindAllStringSubmatch(reasons, -1) {
+		if !contains(s.closeReasons, m[1]) {
+			s.closeReasons = append(s.closeReasons, m[1])
+		}
+	}
+	if len(s.closeReasons) == 0 {
+		fmt.Fprintf(os.Stderr, "FAIL: extracted no close reasons from protocol.md §8 (%q)\n", reasons)
+		os.Exit(1)
+	}
 	return s
+}
+
+// universalFieldClaims returns, for each sentence of protocol.md that states what
+// EVERY inner plaintext object has, the backticked tokens in it. That is the shape
+// of D24's claim ("the inner plaintext object always has a `type` and a `mid`"),
+// which stood from 3.0.0 to 3.3.1 although three link-local types carry no mid.
+// Paragraphs are joined before splitting into sentences, so a claim wrapped across
+// lines is still one sentence.
+func universalFieldClaims(protocol string) [][]string {
+	var out [][]string
+	claim := regexp.MustCompile(`(?i)\binner plaintext object\b.*\bhas\b`)
+	tok := regexp.MustCompile("`([a-z]+)`")
+	for _, para := range regexp.MustCompile(`\n\s*\n`).Split(protocol, -1) {
+		joined := strings.Join(strings.Fields(para), " ")
+		for _, sentence := range regexp.MustCompile(`[.:;](?:\s|$)`).Split(joined, -1) {
+			if !claim.MatchString(sentence) {
+				continue
+			}
+			var fields []string
+			for _, m := range tok.FindAllStringSubmatch(sentence, -1) {
+				fields = append(fields, m[1])
+			}
+			out = append(out, fields)
+		}
+	}
+	return out
 }
 
 // corpusSchemas returns the distinct "schema" values in messages.json, read as
@@ -679,11 +781,8 @@ func repoRoot() (string, error) {
 	}
 }
 
-// emittedTypeList returns the inner types corpus/emitted.json declares fields for.
-// Read as data, like every other corpus artifact, so the allowlist and the spec
-// stay two independent statements that must agree rather than one derived from
-// the other.
-func emittedTypeList(path string) ([]string, error) {
+// emittedFieldMap returns corpus/emitted.json's field allowlist, keyed by type.
+func emittedFieldMap(path string) (map[string][]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -697,10 +796,26 @@ func emittedTypeList(path string) ([]string, error) {
 	if len(doc.Types) == 0 {
 		return nil, fmt.Errorf("declares no types")
 	}
-	out := make([]string, 0, len(doc.Types))
-	for t := range doc.Types {
-		out = append(out, t)
+	return doc.Types, nil
+}
+
+func sortedKeys(m map[string][]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out
+}
+
+// emittedTypeList returns the inner types corpus/emitted.json declares fields for.
+// Read as data, like every other corpus artifact, so the allowlist and the spec
+// stay two independent statements that must agree rather than one derived from
+// the other.
+func emittedTypeList(path string) ([]string, error) {
+	types, err := emittedFieldMap(path)
+	if err != nil {
+		return nil, err
+	}
+	return sortedKeys(types), nil
 }

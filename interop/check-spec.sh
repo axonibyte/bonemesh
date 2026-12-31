@@ -67,7 +67,8 @@ while [ "$i" -lt 10 ]; do
   for tok in \
     $(echo "$out" | sed -n 's/.*missing .*(spec pins "\(.*\)")/\1/p') \
     $(echo "$out" | sed -n 's/.*does not read \(BONEMESH_[A-Z0-9_]*\),.*/\1/p') \
-    $(echo "$out" | sed -n 's/.*never names message type "\(.*\)"/\1/p')
+    $(echo "$out" | sed -n 's/.*never names message type "\(.*\)"/\1/p') \
+    $(echo "$out" | sed -n 's/.*never names close reason "\([^"]*\)".*/\1/p')
   do
     printf '"%s"\n' "$tok" >> "$work/js/src/fake.js"
     added=1
@@ -193,6 +194,39 @@ sed 's/^| Handshake frame max |/| Handshake frame maximum |/' "$repo/spec/protoc
 expect_fail "a reworded spec table" "cannot extract handshake frame cap"
 cp "$repo/spec/protocol.md" "$work/spec/protocol.md"
 
+# 5b. D22's shape: §8 defining a close reason no implementation emits. The real
+#     text before 4400d91 is restored here, parenthetical and all.
+#     The spec's markdown backticks are spelled $bt so the sed scripts can be
+#     double-quoted without the shell reading them as command substitutions.
+bt=$(printf '\140')
+sed "s/  node is stopping), ${bt}idle${bt} (the idle timeout fired, §7) and ${bt}protocol-error${bt},/  node is stopping), ${bt}idle${bt} (the idle timeout fired, §7), ${bt}rekey-failed${bt} (a rekey exchange did not complete, ${bt}security.md${bt} §6) and ${bt}protocol-error${bt},/" \
+  "$repo/spec/protocol.md" > "$work/spec/protocol.md"
+expect_fail "a defined close reason nobody emits (D22)" "never names close reason \"rekey-failed\""
+cp "$repo/spec/protocol.md" "$work/spec/protocol.md"
+
+# 5c. ...and the code side of the same check: an implementation that stops naming
+#     a defined reason.
+grep -v '^"idle"$' "$work/fake.js.good" > "$work/js/src/fake.js"
+expect_fail "an implementation that never names a defined close reason" "never names close reason \"idle\""
+cp "$work/fake.js.good" "$work/js/src/fake.js"
+
+# 5d. D24's shape: §4 claiming a field on every inner object that the emitted-field
+#     allowlist does not give every type. The sentence as it read before c80bb4c.
+sed "s/^Every inner plaintext object has a ${bt}type${bt}\. The routed kinds/The inner plaintext object always has a ${bt}type${bt} and a ${bt}mid${bt}: The routed kinds/" \
+  "$repo/spec/protocol.md" > "$work/spec/protocol.md"
+expect_fail "a universal mid claim (D24)" "every inner plaintext object has \`mid\`, but corpus emitted.json gives \"probe\""
+cp "$repo/spec/protocol.md" "$work/spec/protocol.md"
+
+# 5e. Both new extractions must fail loudly when the wording they read changes.
+sed "s/^Every inner plaintext object has a ${bt}type${bt}\./Each inner message carries a ${bt}type${bt}./" \
+  "$repo/spec/protocol.md" > "$work/spec/protocol.md"
+expect_fail "a reworded every-inner-object sentence" "found no sentence in protocol.md stating"
+cp "$repo/spec/protocol.md" "$work/spec/protocol.md"
+sed 's/^- The \*\*defined\*\* close reasons/- The **specified** close reasons/' \
+  "$repo/spec/protocol.md" > "$work/spec/protocol.md"
+expect_fail "a reworded close-reason sentence" "cannot extract §8 defined close reasons"
+cp "$repo/spec/protocol.md" "$work/spec/protocol.md"
+
 # 6. A repository root nested under a directory named like a build artifact must
 #    still be searched. The exclusions (build/, target/, vendor/, node_modules/)
 #    are matched against the path RELATIVE to the root; matching the absolute path
@@ -234,7 +268,9 @@ if ! "$bin" -root "$work" >"$work/final.log" 2>&1; then
 fi
 echo "SELF-TEST PASS: the checker fails on dropped constants, undocumented tunables,"
 echo "                spec drift, corpus drift, a reworded spec, a digit-separated"
-echo "                near-miss, an EMITTED type the spec never lists, and a spec'd"
-echo "                type with no corpus schema; recognises idiomatic 16_777_216;"
+echo "                near-miss, an EMITTED type the spec never lists, a spec'd"
+echo "                type with no corpus schema, a defined close reason nobody"
+echo "                names (D22), and a universal field claim the allowlist"
+echo "                denies (D24); recognises idiomatic 16_777_216;"
 echo "                searches a root nested under build/; and still excludes"
 echo "                vendored files"
