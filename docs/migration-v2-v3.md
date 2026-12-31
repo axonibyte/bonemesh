@@ -85,6 +85,60 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   Within a single version there is no such caveat: the 49-cell interop matrix sends
   96 KB in every pair.
 
+## Notes for 3.5.0
+
+- **Nothing on the wire changed.** `v` stays 3, no pinned vector moves, and a
+  mixed 3.4.0/3.5.0 mesh interoperates. What changed is how every port's
+  sockets behave, which a peer can observe: `protocol.md` §3.1 now fixes it so
+  no behavior tells a peer which language a node is written in.
+
+- **A configurable listen address, dual-stack by default.** Before 3.5.0 no
+  port let a caller choose the listen address, and four of seven (Rust, Python,
+  PHP, Elixir) accepted IPv4 peers only. Every port now listens on `::` with
+  `IPV6_V6ONLY` cleared, so one socket takes IPv6 peers and IPv4 peers (as
+  v4-mapped), and takes an optional listen host:
+
+  | Port | Option |
+  |---|---|
+  | Go | `Config.ListenHost` |
+  | Rust | `Config.listen_host: Option<String>` |
+  | Python | `Config(..., listen_host=...)` |
+  | JS | `listenHost` in the node config |
+  | PHP | `$cfg['listenHost']` |
+  | Java | `Node.start(..., port, listenHost)`; the old overload still works |
+  | Elixir | `listen_host:` start option |
+
+  Unset, a node falls back to `0.0.0.0` only when the host has no IPv6
+  (`EAFNOSUPPORT`, `EADDRNOTAVAIL` or `EPROTONOSUPPORT`); a host you set is
+  bound as given or the start fails.
+
+- **The other socket behavior, now the same everywhere and set explicitly:**
+  `SO_REUSEADDR` on (an Elixir node can now restart on its port while old
+  connections sit in `TIME_WAIT`); a listen backlog of 65535 requested, which
+  the host caps (it was 5 to 511 depending on the port); `TCP_NODELAY` on and
+  kernel keepalive off on every socket (Go ran a 15 s keepalive); and a dial
+  that tries each resolved address in order, one at a time, under one 5 s
+  deadline (Rust, Python and JS had no deadline -- about 133 s against a dead
+  peer -- and Java tried only the first address).
+
+- **Fixes found along the way.** PHP mangled a bare IPv6 literal it dialed;
+  an Elixir node that cannot bind now returns an error rather than crashing;
+  and in Rust, a closed link whose peer never reads now gives up at its 5 s
+  flush deadline on Windows too (it relied on a cross-thread `shutdown`, which
+  does not interrupt a blocked send there).
+
+- **Rust stays cross-platform.** It sets the socket options itself -- `libc` on
+  Unix, its own Winsock declarations on Windows -- with no new crates, and its
+  tenant now builds, lints and runs the whole suite for Windows under Wine.
+
+- **Known limits.** PHP cannot set keepalive or address reuse itself without
+  its sockets extension; both already behave as §3.1 requires by default.
+  Rust, PHP and Java cannot cut short a name lookup that hangs inside the
+  resolver. Go asks for a backlog of 128 if it cannot read the host maximum.
+  Elixir orders a host's IPv6 addresses before its IPv4 ones, the nearest it
+  can come to the resolver's own order. Wine runs Winsock over Linux sockets,
+  so Windows-only kernel quirks are not covered by the Rust Windows run.
+
 ## Notes for 3.4.0
 
 - **Nothing on the wire changed.** `v` stays 3, no pinned vector moves, and a
