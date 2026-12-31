@@ -1908,6 +1908,34 @@ mod sendlock_tests {
         (client, server)
     }
 
+    // What the close tests below queue: STUCK_FRAMES frames of STUCK_PAD bytes,
+    // about 13 KB each once sealed, a few hundred KB in all.
+    const STUCK_FRAMES: i64 = 24;
+    const STUCK_PAD: usize = 10_000;
+    // The send and receive buffers a stuck pair is pinned to (Linux doubles it).
+    const SMALL_BUF: i32 = 8 * 1024;
+
+    // A pair whose near end's send buffer and far end's receive buffer are
+    // pinned small, so a backlog of a few hundred KB stays in the outbox while
+    // the far end is not read. These tests used to queue 200 frames of about
+    // 40 KB instead, because a default loopback socket autotunes its buffers
+    // up to several MB and swallowed smaller backlogs whole, which let a test
+    // pass with nothing queued. But a peer that then had to read about 8 MB
+    // inside the 5 s flush deadline missed it on a loaded host (117 of 120
+    // runs failed with 12 copies in parallel on a 4-CPU host). Setting a buffer turns
+    // its autotuning off on Linux and FreeBSD. The receive buffer is set on the
+    // listener so the accepted socket has it from the handshake on, and the
+    // window it advertises is small from the start.
+    fn stuck_pair() -> (TcpStream, TcpStream) {
+        use crate::sockets::tests::{k, set_opt};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        set_opt(&listener, k::SOL_SOCKET, k::SO_RCVBUF, SMALL_BUF);
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_opt(&client, k::SOL_SOCKET, k::SO_SNDBUF, SMALL_BUF);
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
     fn listen(i: &Arc<Inner>) -> Receiver<Value> {
         let (tx, rx) = channel();
         i.listeners.lock().unwrap().push(tx);
@@ -1987,12 +2015,12 @@ mod sendlock_tests {
     #[test]
     fn close_delivers_what_is_queued_first() {
         let i = inner("self");
-        let (near, far) = pair();
+        let (near, far) = stuck_pair();
         let r = BufReader::new(near.try_clone().unwrap());
         register(&i, "peer", near, r, transport(), true, "");
         let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
-        let big = "y".repeat(30_000); // sealed and base64d, still under the 64 KiB frame cap
-        const QUEUED: i64 = 200;
+        let big = "y".repeat(STUCK_PAD);
+        const QUEUED: i64 = STUCK_FRAMES;
         for t in 0..QUEUED {
             assert!(send_to_link(&i, "peer", &json!({"type": "probe", "token": t, "pad": big})), "frame {t} refused before any close");
         }
@@ -2031,15 +2059,17 @@ mod sendlock_tests {
     fn a_closed_link_stops_reading_during_its_flush() {
         let i = inner("self");
         let got = listen(&i);
-        let (near, mut far) = pair();
+        let (near, mut far) = stuck_pair();
         let r = BufReader::new(near.try_clone().unwrap());
         register(&i, "peer", near, r, transport(), true, "");
         let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
-        let big = "y".repeat(30_000);
-        for t in 0..200 {
+        let big = "y".repeat(STUCK_PAD);
+        for t in 0..STUCK_FRAMES {
             send_to_link(&i, "peer", &json!({"type": "probe", "token": t, "pad": big}));
         }
         thread::sleep(Duration::from_millis(200));
+        let backlog = link.lock().unwrap().out.queued();
+        assert!(backlog > 1, "nothing was still queued at close ({backlog}); the test proves nothing");
         deregister(&i, "peer", &link);
         assert!(!link.lock().unwrap().out.finished(), "the flush ended early; the test proves nothing");
 
@@ -2055,13 +2085,13 @@ mod sendlock_tests {
     #[test]
     fn close_gives_up_on_a_peer_that_never_reads() {
         let i = inner("self");
-        let (near, _far) = pair();
+        let (near, _far) = stuck_pair();
         let r = BufReader::new(near.try_clone().unwrap());
         register(&i, "peer", near, r, transport(), true, "");
         let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
-        // Far more than any socket buffer holds, so the writer is stuck in write_all.
-        let big = "y".repeat(30_000);
-        for _ in 0..200 {
+        // Far more than the pinned buffers hold, so the writer is stuck in write_all.
+        let big = "y".repeat(STUCK_PAD);
+        for _ in 0..STUCK_FRAMES {
             send_to_link(&i, "peer", &message::data("cccccccccccccccccccccccccccccccc", "self", "peer", 8, json!(big)));
         }
         let start = Instant::now();
@@ -2084,16 +2114,18 @@ mod sendlock_tests {
     #[test]
     fn destroy_stops_a_writer_stuck_on_a_peer_that_never_reads() {
         let i = inner("self");
-        let (near, _far) = pair();
+        let (near, _far) = stuck_pair();
         let r = BufReader::new(near.try_clone().unwrap());
         register(&i, "peer", near, r, transport(), true, "");
         let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
-        let big = "y".repeat(30_000);
-        for _ in 0..200 {
+        let big = "y".repeat(STUCK_PAD);
+        for _ in 0..STUCK_FRAMES {
             send_to_link(&i, "peer", &message::data("cccccccccccccccccccccccccccccccc", "self", "peer", 8, json!(big)));
         }
         thread::sleep(Duration::from_millis(300));
         assert!(!link.lock().unwrap().out.finished(), "the writer had already stopped; the test proves nothing");
+        let backlog = link.lock().unwrap().out.queued();
+        assert!(backlog > 1, "nothing was still queued ({backlog}), so no send was stuck; the test proves nothing");
         let start = Instant::now();
         link.lock().unwrap().out.destroy();
         while !link.lock().unwrap().out.finished() {

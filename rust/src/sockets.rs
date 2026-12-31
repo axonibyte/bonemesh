@@ -197,7 +197,7 @@ pub(crate) mod tests {
     pub(crate) mod k {
         pub(crate) use libc::{
             EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, ECONNREFUSED, EPROTONOSUPPORT, ETIMEDOUT, IPPROTO_IPV6,
-            IPPROTO_TCP, IPV6_V6ONLY, SOL_SOCKET, SO_KEEPALIVE, SO_REUSEADDR, TCP_NODELAY,
+            IPPROTO_TCP, IPV6_V6ONLY, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, TCP_NODELAY,
         };
     }
     #[cfg(windows)]
@@ -205,6 +205,8 @@ pub(crate) mod tests {
         pub(crate) const SOL_SOCKET: i32 = 0xffff;
         pub(crate) const SO_REUSEADDR: i32 = 4;
         pub(crate) const SO_KEEPALIVE: i32 = 8;
+        pub(crate) const SO_SNDBUF: i32 = 0x1001;
+        pub(crate) const SO_RCVBUF: i32 = 0x1002;
         pub(crate) const IPPROTO_TCP: i32 = 6;
         pub(crate) const TCP_NODELAY: i32 = 1;
         pub(crate) const IPPROTO_IPV6: i32 = 41;
@@ -248,9 +250,9 @@ pub(crate) mod tests {
     }
 
     // setsockopt called directly, for a test to put a socket in the state the
-    // code under test must change.
+    // code under test must change, or to pin a socket's buffers small.
     #[cfg(unix)]
-    fn set_opt(s: &impl std::os::fd::AsRawFd, level: c_int, name: c_int, value: c_int) {
+    pub(crate) fn set_opt(s: &impl std::os::fd::AsRawFd, level: c_int, name: c_int, value: c_int) {
         // SAFETY: setsockopt reads `len` bytes from `value`, alive for the call.
         let r = unsafe {
             libc::setsockopt(
@@ -265,7 +267,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(windows)]
-    fn set_opt(s: &impl std::os::windows::io::AsRawSocket, level: c_int, name: c_int, value: c_int) {
+    pub(crate) fn set_opt(s: &impl std::os::windows::io::AsRawSocket, level: c_int, name: c_int, value: c_int) {
         // SAFETY: setsockopt reads `len` bytes from `value`, alive for the call.
         let r = unsafe {
             sys::setsockopt(
