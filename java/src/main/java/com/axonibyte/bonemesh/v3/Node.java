@@ -9,6 +9,7 @@ package com.axonibyte.bonemesh.v3;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -33,6 +34,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 
 import org.json.JSONObject;
@@ -236,12 +241,42 @@ public final class Node {
   }
 
   // Resolves the host and dials it under one deadline (protocol.md §3.1). The
-  // clock starts before resolution, so a slow lookup spends the same budget.
+  // clock starts before resolution, so a slow lookup spends the same budget,
+  // and a lookup that outlives the whole budget ends the dial.
   static Socket dial(String host, int port) throws IOException {
     long start = System.nanoTime();
-    InetAddress[] addrs = InetAddress.getAllByName(host);
+    InetAddress[] addrs = resolve(host, DIAL_DEADLINE_MILLIS);
     long spent = (System.nanoTime() - start) / 1_000_000L;
     return dial(addrs, port, DIAL_DEADLINE_MILLIS - spent, Node::connectOnce);
+  }
+
+  // InetAddress.getAllByName, given up on after budgetMillis. The lookup has no
+  // timeout and cannot be interrupted (the system resolver is a blocking native
+  // call), so it runs on a daemon thread of its own and the dial waits for it
+  // only as long as the budget allows. A lookup that outlives the budget is
+  // abandoned: its thread ends whenever the resolver finally answers, and the
+  // answer goes nowhere. A literal address is parsed by getAllByName without a
+  // lookup (D29). The JVM's resolver is the seam: the suite installs one through
+  // InetAddressResolverProvider.
+  static InetAddress[] resolve(String host, long budgetMillis) throws IOException {
+    FutureTask<InetAddress[]> lookup = new FutureTask<>(() -> InetAddress.getAllByName(host));
+    Thread worker = new Thread(lookup, "bonemesh-resolve");
+    worker.setDaemon(true);
+    worker.start();
+    try {
+      return lookup.get(budgetMillis, TimeUnit.MILLISECONDS);
+    } catch(TimeoutException e) {
+      throw new SocketTimeoutException("dial timed out after " + budgetMillis + " ms resolving " + host);
+    } catch(InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("interrupted resolving " + host);
+    } catch(ExecutionException e) {
+      Throwable cause = e.getCause();
+      if(cause instanceof IOException io) throw io;
+      if(cause instanceof RuntimeException re) throw re;
+      if(cause instanceof Error err) throw err;
+      throw new IOException("resolving " + host, cause);
+    }
   }
 
   // Tries each address in the resolver's order, one at a time and never two at

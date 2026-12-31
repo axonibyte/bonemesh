@@ -13,6 +13,7 @@ import java.net.spi.InetAddressResolver;
 import java.net.spi.InetAddressResolverProvider;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.stream.Stream;
 
 /**
@@ -22,7 +23,8 @@ import java.util.stream.Stream;
  * so {@link DialAddressTest} can see whether a dial consulted it. One addition:
  * a name under {@link #TEST_SUFFIX} resolves to 127.0.0.1 here, so a test can
  * dial a fresh, never-cached name without the network; and a name under
- * {@link #V6_FIRST_SUFFIX} resolves to two addresses.
+ * {@link #V6_FIRST_SUFFIX} resolves to two addresses; and a name under
+ * {@link #HANG_SUFFIX} never answers until a test releases it.
  *
  * <p>It is JVM-wide by design of the SPI, so every test in this JVM resolves
  * through it; it only records and delegates, so their behaviour is the
@@ -42,6 +44,16 @@ public class CountingResolverProvider extends InetAddressResolverProvider {
    */
   static final String V6_FIRST_SUFFIX = ".v6first" + TEST_SUFFIX;
 
+  /**
+   * Names under this suffix hang the lookup, as a resolver that never answers
+   * would, until {@link #hang} is counted down. The wait ignores interrupts, as
+   * the system resolver's blocking native call does.
+   */
+  static final String HANG_SUFFIX = ".hang" + TEST_SUFFIX;
+
+  /** Holds every lookup under {@link #HANG_SUFFIX}; a test replaces and releases it. */
+  static volatile CountDownLatch hang = new CountDownLatch(1);
+
   static void reset() { LOOKUPS.clear(); }
 
   @Override public InetAddressResolver get(Configuration configuration) {
@@ -50,6 +62,20 @@ public class CountingResolverProvider extends InetAddressResolverProvider {
       @Override public Stream<InetAddress> lookupByName(String host, LookupPolicy policy)
           throws UnknownHostException {
         LOOKUPS.add("name:" + host);
+        if(host.endsWith(HANG_SUFFIX)) {
+          CountDownLatch hold = hang;
+          boolean interrupted = false;
+          while(true) {
+            try {
+              hold.await();
+              break;
+            } catch(InterruptedException e) {
+              interrupted = true;
+            }
+          }
+          if(interrupted) Thread.currentThread().interrupt();
+          throw new UnknownHostException(host + ": released by the test");
+        }
         if(host.endsWith(V6_FIRST_SUFFIX))
           return Stream.of(
               InetAddress.getByAddress(host, new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }),

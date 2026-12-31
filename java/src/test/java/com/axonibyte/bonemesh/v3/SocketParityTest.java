@@ -33,6 +33,12 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -316,6 +322,42 @@ public class SocketParityTest {
     long ms = (System.nanoTime() - t0) / 1_000_000L;
     assertEquals(1, attempts.size(), "a dial whose deadline was spent tried another address");
     assertTrue(ms < 1200, "the dial ran " + ms + " ms against a 600 ms deadline");
+  }
+
+  // The one deadline covers resolution (protocol.md §3.1): a name whose lookup
+  // never answers ends the dial at 5 s (within 10 %), through the real dial and
+  // the JVM's real resolver path, with only the resolver replaced. The dial runs
+  // on a thread the test bounds, so a dial that does hang fails here with a
+  // message rather than hanging the suite.
+  @Test void aResolverThatNeverAnswersEndsTheDialAtItsDeadline() throws Exception {
+    CountDownLatch hold = new CountDownLatch(1);
+    CountingResolverProvider.hang = hold;
+    String name = "peer-" + System.nanoTime() + CountingResolverProvider.HANG_SUFFIX;
+    try {
+      long t0 = System.nanoTime();
+      CompletableFuture<Socket> dial = CompletableFuture.supplyAsync(() -> {
+        try {
+          return Node.dial(name, 9);
+        } catch(IOException e) {
+          throw new CompletionException(e);
+        }
+      });
+      Throwable failure;
+      try {
+        dial.get(10, TimeUnit.SECONDS).close();
+        throw new AssertionError("a name that never resolved was dialed");
+      } catch(TimeoutException e) {
+        throw new AssertionError("a resolver that never answers held the dial past 10 s");
+      } catch(ExecutionException e) {
+        failure = e.getCause();
+      }
+      long ms = (System.nanoTime() - t0) / 1_000_000L;
+      assertTrue(CountingResolverProvider.LOOKUPS.contains("name:" + name), "the name never reached the resolver");
+      assertInstanceOf(SocketTimeoutException.class, failure, "the dial failed, but not on its deadline");
+      assertTrue(ms >= 4500 && ms <= 5500, "the dial ended after " + ms + " ms, not at 5000");
+    } finally {
+      hold.countDown();
+    }
   }
 
   @Test void dialFallsThroughToTheNextResolvedAddress() throws Exception {
