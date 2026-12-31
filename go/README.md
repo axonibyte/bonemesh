@@ -36,6 +36,13 @@ every Go module in the tree, and `--self-test` proves it can still fail. It
 exists because nothing else can see this class of fault: a wrong module path
 builds and tests perfectly (see `docs/defects.md` D25).
 
+Pushing a `go/vX.Y.Z` tag runs `.forgejo/workflows/go-tag.yml`, which runs
+`sh ci/check-go-tag.sh go/vX.Y.Z`: it downloads that version from an empty module
+cache straight from the forge (`GOPROXY=direct`) and through `proxy.golang.org`
+(retried for up to 10 minutes while the proxy catches up), with `GOSUMDB` on,
+and requires both routes to serve the same `h1:` sum. Run it by hand the same
+way after tagging; `--self-test` proves it can still fail.
+
 ## Build
 
 ```sh

@@ -1,0 +1,56 @@
+# A Go release tag is fetchable the way a consumer fetches it (issue #26).
+#
+# ci.yml deliberately runs nothing on a `go/v*` tag: it names the same commit as
+# the bare release tag, whose run has already tested that tree (read the comment
+# on ci.yml's push trigger). What no suite can see is whether `go get` of the
+# new version works -- the tag on the public forge, the forge's `?go-get=1`
+# answer, the module path, and the checksum database. Until this workflow every
+# Go release was checked by hand. ci/check-go-tag.sh holds the whole check and
+# says why each part is there; this file only decides when it runs.
+#
+# Same conventions as ci.yml: no actions/checkout, a timeout(1) on every
+# external call plus a timeout-minutes backstop, and the script's own self-test
+# before it is trusted.
+name: go-tag
+
+on:
+  push:
+    # `*` does not cross `/`, and a Go tag is exactly go/vX.Y.Z.
+    tags: ['go/v*']
+
+jobs:
+  fetchable:
+    # The runner ci.yml's impls job uses, which has Go.
+    runs-on: freebsd-15-jail
+    # The proxy route may retry for up to 10 minutes (GO_TAG_PROXY_WAIT), twice
+    # over: once in the self-test's accept arm, once for the new tag.
+    timeout-minutes: 40
+    steps:
+      - name: probe the runner (non-fatal; names what is absent)
+        run: |
+          echo "runner: $(uname -srm)"
+          for t in git go go126; do
+            p=$(command -v "$t" 2>/dev/null) || p=""
+            if [ -n "$p" ]; then echo "$t: $p"; else echo "$t: ABSENT"; fi
+          done
+
+      - name: fetch the tagged tree with git, not a JS action
+        run: |
+          set -o pipefail
+          rc=0
+          repo="${GITHUB_SERVER_URL:-https://forge.axonibyte.com}/${GITHUB_REPOSITORY}.git"
+          timeout 180 git clone --quiet --depth 1 --branch "${GITHUB_REF_NAME}" "$repo" src > clone.log 2>&1 || rc=$?
+          if [ "$rc" = 124 ]; then echo "fetching ${GITHUB_REF_NAME} did not answer in 180s"; exit 1; fi
+          if [ "$rc" != 0 ]; then echo "fetching ${GITHUB_REF_NAME} failed rc=$rc"; tail -5 clone.log; exit 1; fi
+          echo "fetched: ${GITHUB_REF_NAME}"
+          echo "HEAD: $(git -C src rev-parse --short HEAD)"
+
+      - name: the check can fail (self-test)
+        run: |
+          cd src || exit 1
+          sh ci/check-go-tag.sh --self-test
+
+      - name: the tagged version is fetchable, direct and through the proxy
+        run: |
+          cd src || exit 1
+          sh ci/check-go-tag.sh "${GITHUB_REF_NAME}"

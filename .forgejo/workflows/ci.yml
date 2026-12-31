@@ -42,7 +42,8 @@ on:
     # Why a Go tag should trigger nothing at all: it names the SAME COMMIT as
     # the bare tag, so every suite has already run on that tree, and the release
     # step would have nothing to publish for it. See go/README.md for why the Go
-    # module needs a second tag that Go's resolver can read.
+    # module needs a second tag that Go's resolver can read. What a Go tag does
+    # need -- proof that `go get` of it works -- is go-tag.yml's job (issue #26).
     #
     # The history here is a filter that matched nothing: this was `['v*']` while
     # every tag in the repository is bare, so the release job added in 2977249
