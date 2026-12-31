@@ -87,7 +87,15 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
 
 ## Notes for the next release (unreleased)
 
-- **Nothing on the wire changed.** These are §3.1 socket parity fixes.
+- **Nothing on the wire changed.** These are parity, security and release
+  fixes; a mixed mesh interoperates.
+
+- **The repository's history was rewritten (issue #15).** Every commit and
+  tag is now authored, committed and tagged by Caleb L. Power, so every sha
+  changed and every tag from 0.1.0 to 3.5.0 was moved to its rewritten
+  commit. Trees did not change: the Go module sums for v3.3.2 through v3.5.0
+  still verify against sum.golang.org. A clone from before 2026-12-31 should
+  be re-cloned, or reset to the new `main`.
 
 - **A listen host is a literal IP address in every port.** `protocol.md` §3.1
   now says so: dotted-decimal IPv4 (four parts, no leading zeros) or IPv6
@@ -115,6 +123,33 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   maximum, and `SOMAXCONN` on Windows. The listener is now built through
   syscalls (`listen(fd, 65535)`) and wrapped with `net.FileListener`, with no
   new dependency.
+
+- **PHP requires ext/sockets.** `php/composer.json` declares it, and a node
+  refuses to start or dial without it, naming the extension. With it, PHP sets
+  every §3.1 socket option itself (SO_REUSEADDR, V6ONLY, keepalive) instead of
+  relying on PHP's and the kernel's defaults. Install `php-sockets` (or your
+  platform's equivalent) before upgrading.
+
+- **A name lookup that never answers ends the dial at 5 s in every port.**
+  Rust, Java and PHP resolved in calls that could not be cut short, so a hung
+  resolver held their dials past §3.1's one deadline. Rust and Java now
+  resolve on a thread they abandon at the deadline; PHP resolves in a child
+  process it kills.
+
+- **The key log is created owner-only (0600) in every port.** It holds
+  session keys; six ports created it with the umask's mode. An existing file
+  keeps its mode. Rust also wrote each record in pieces, so a reader could see
+  half a record; every port now appends a record in one write.
+
+- **Every release attaches a package for every port.** Beside the jar: the
+  Rust crate, the npm tarball, a Python wheel and sdist, a PHP zip and an
+  Elixir source tarball, all covered by `SHA256SUMS`. Go is fetched by tag,
+  and a new CI job proves each `go/v*` tag fetchable. Publishing to the
+  language registries is documented in `docs/releasing.md`.
+
+- **End-to-end payload protection is out of scope for v3** (decision #30).
+  Relays are trusted members and see what they forward; an application that
+  needs confidentiality from other members protects its payload itself.
 
 - **Known limits.** On Windows, Go releases the original listener handle with
   `CloseHandle` rather than `closesocket` once `net.FileListener` holds its
