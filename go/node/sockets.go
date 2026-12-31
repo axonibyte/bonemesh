@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"syscall"
 	"time"
 )
 
@@ -19,16 +18,17 @@ import (
 // dialTimeout is the one deadline that covers a whole dial, resolve included.
 const dialTimeout = 5 * time.Second
 
-// Listen backlog: §3.1 requires every implementation to request 65535. Go's
-// net package offers no way to pass one: it always requests
-// listenerBacklog(), which is the kernel's own maximum (kern.ipc.soacceptqueue
-// on FreeBSD, net.core.somaxconn on Linux, kern.ipc.somaxconn on Darwin)
-// truncated to 65535 (go1.26 net/sock_bsd.go and net/sock_linux.go,
-// maxListenerBacklog). The kernel caps a 65535 request at that same maximum,
-// so the queue Go ends with is the queue a 65535 request gets. The one
-// divergence is Go's own fallback: if the sysctl cannot be read it requests
-// syscall.SOMAXCONN (128). Not readable back from a socket portably, so the
-// interop tier, not a unit test, is where it is observed.
+// listenBacklog is the backlog §3.1 requires every implementation to request;
+// the kernel caps it at its own maximum (somaxconn, kern.ipc.soacceptqueue).
+//
+// Go's net package offers no way to pass a backlog. It requests the kernel
+// maximum it reads from sysctl, truncated to 65535, falls back to
+// syscall.SOMAXCONN (128) when it cannot read it, and on Windows always asks
+// for SOMAXCONN (0x7fffffff, "a reasonable maximum"). So the listener is
+// built here instead: socket, options, bind and listen(fd, 65535) through
+// syscalls, then handed to net.FileListener, which gives an ordinary
+// *net.TCPListener on the runtime's poller (Windows included since go1.26).
+const listenBacklog = 65535
 
 // listen binds the node's listener per §3.1: host as given when set, else `::`
 // dual-stack, falling back to 0.0.0.0 only when the host has no IPv6.
@@ -49,37 +49,23 @@ func listenWith(host string, port int, bind func(host string, port int) (net.Lis
 	return l, err
 }
 
-// bindTCP binds one listening socket. An address literal fixes the family
-// ("tcp4"/"tcp6"): Go's plain "tcp" listen silently binds 0.0.0.0 for `::` on
-// a host without IPv6, which would be a fallback the caller never asked for.
+// bindTCP binds one listening socket. An address literal fixes the family, so
+// `::` on a host without IPv6 fails rather than quietly binding 0.0.0.0, which
+// would be a fallback the caller never asked for. A name is resolved as Go's
+// own "tcp" listen resolves it (its first IPv4 address, if it has one).
 func bindTCP(host string, port int) (net.Listener, error) {
-	network := "tcp"
+	var ap netip.AddrPort
 	if a, err := netip.ParseAddr(host); err == nil {
-		if a.Is4() || a.Is4In6() {
-			network = "tcp4"
-		} else {
-			network = "tcp6"
+		ap = netip.AddrPortFrom(a.Unmap(), uint16(port))
+	} else {
+		ta, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err != nil {
+			return nil, err
 		}
+		ap = ta.AddrPort()
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
-	lc := net.ListenConfig{KeepAlive: -1, Control: listenerControl}
-	return lc.Listen(context.Background(), network, net.JoinHostPort(host, strconv.Itoa(port)))
-}
-
-// listenerControl runs on the listening socket after it is created and before
-// it is bound: SO_REUSEADDR on, and on an IPv6 socket IPV6_V6ONLY off (Go's
-// "tcp6" sets it on, and FreeBSD defaults it on).
-func listenerControl(network, _ string, c syscall.RawConn) error {
-	var serr error
-	err := c.Control(func(fd uintptr) {
-		serr = setListenerSockopts(fd, network == "tcp6")
-	})
-	if err != nil {
-		return err
-	}
-	if serr != nil {
-		return fmt.Errorf("listener socket options: %w", serr)
-	}
-	return nil
+	return listenTCP(ap)
 }
 
 // tuneConn sets the two per-connection options on an accepted or dialed

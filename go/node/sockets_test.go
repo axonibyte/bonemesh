@@ -8,8 +8,7 @@
 // show it, and through a seam only where it cannot (a host lacking IPv6, an
 // interleaving of dial attempts).
 //
-// What this file does not prove: the listen backlog. It cannot be read back
-// from a socket portably, so it is left to the interop tier; see the backlog note in sockets.go.
+// The listen backlog is backlog_test.go's.
 // Unix-only because the oracles read options back with getsockopt.
 package node
 
