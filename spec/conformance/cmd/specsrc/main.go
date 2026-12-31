@@ -634,12 +634,12 @@ func closeDigitSeparators(src string) string {
 // the duplication is what makes this an independent check.
 func emittedTypes(src string) []string {
 	pats := []*regexp.Regexp{
-		regexp.MustCompile(`"type"\s*:\s*"([a-z0-9]+)"`),         // Go, Rust, JS object literals
-		regexp.MustCompile(`'type'\s*=>\s*'([a-z0-9]+)'`),        // PHP
-		regexp.MustCompile(`"type"\s*=>\s*"([a-z0-9]+)"`),        // Elixir
+		regexp.MustCompile(`"type"\s*:\s*"([a-z0-9]+)"`),       // Go, Rust, JS object literals
+		regexp.MustCompile(`'type'\s*=>\s*'([a-z0-9]+)'`),      // PHP
+		regexp.MustCompile(`"type"\s*=>\s*"([a-z0-9]+)"`),      // Elixir
 		regexp.MustCompile(`\.put\("type",\s*"([a-z0-9]+)"\)`), // Java
-		regexp.MustCompile(`"type":\s*"([a-z0-9]+)"`),             // Python dict literals
-		regexp.MustCompile(`type:\s*'([a-z0-9]+)'`),               // JS shorthand
+		regexp.MustCompile(`"type":\s*"([a-z0-9]+)"`),          // Python dict literals
+		regexp.MustCompile(`type:\s*'([a-z0-9]+)'`),            // JS shorthand
 	}
 	seen := map[string]bool{}
 	var out []string

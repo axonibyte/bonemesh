@@ -120,7 +120,8 @@ case "$impl" in
     # all of them, and it needs the whole repository.
     log "go test ./... in spec/conformance"
     (cd spec/conformance && GOTOOLCHAIN=local GOFLAGS=-mod=vendor "$go" test ./...)
-    log "tier 3: source-as-data"
+    log "tier 3: source-as-data, after proving it can fail"
+    sh interop/check-spec.sh --self-test
     sh interop/check-spec.sh
     # The interop tiers run in a reaper tenant, not here, but whether they test
     # the code under test rests on this one helper's rebuild decision (D16). Its
