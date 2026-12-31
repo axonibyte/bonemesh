@@ -34,6 +34,8 @@ This repository is organized as a super-repo:
 - **[spec/protocol.md](spec/protocol.md)** and
   **[spec/security.md](spec/security.md)** — the normative wire and security
   specifications.
+- **[docs/releasing.md](docs/releasing.md)** — cutting a release, the package
+  each port attaches to it, and what remains to publish each to its registry.
 - **[docs/PLAN.md](docs/PLAN.md)**, **[docs/decisions.md](docs/decisions.md)**,
   **[docs/defects.md](docs/defects.md)** — the roadmap and design/defect
   registries.

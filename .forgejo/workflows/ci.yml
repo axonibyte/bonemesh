@@ -156,6 +156,18 @@ jobs:
           echo "seven implementations green: go rust js php elixir python spec"
 
   java:
+    # THIS JOB STAGES EVERY PORT'S PACKAGE, not only the jar (issue #27), and
+    # keeps its name because the job name is the status context the forge
+    # reports: renaming it would silently break a required check on main.
+    # Why here and not in `impls`, which has the other toolchains: the release
+    # step's closing assertions compare the release's whole asset list against
+    # one declaration (ci/package-impl.sh --expect) and checksum every file into
+    # one SHA256SUMS. Two jobs attaching to one release make both impossible to
+    # state, and only this runner can build the jar. So this runner needs node
+    # and npm, uv and cargo as well as Java; the probe names them, and the
+    # packaging step runs on every build, so a missing one fails the first pull
+    # request rather than the first release.
+    #
     # NO `permissions:` BLOCK, DELIBERATELY. This forge IGNORES the key, so
     # declaring it states a contract nothing enforces. MEASURED on Forgejo
     # 15.0.9, 2026-10-27: a job declaring `permissions: contents: read` was
@@ -181,6 +193,11 @@ jobs:
           for v in 17 21 25; do
             d=/usr/local/openjdk$v
             if [ -d "$d" ]; then echo "openjdk$v: $d"; else echo "openjdk$v: ABSENT"; fi
+          done
+          # What ci/package-impl.sh needs for the other ports' packages.
+          for t in git node npm uv cargo tar jq sha256; do
+            q=$(command -v "$t" 2>/dev/null) || q=""
+            if [ -n "$q" ]; then echo "$t: $q"; else echo "$t: ABSENT"; fi
           done
           timeout 30 java -version 2>&1 | head -1
 
@@ -225,22 +242,52 @@ jobs:
           [ "$rc" = 0 ] || { echo "java rc=$rc"; grep -E "^FAIL|error:|FAILURE" ../java.log | head -12; exit 1; }
           echo "java: $(grep -cE '^(PASS|test-impl|BUILD SUCCESSFUL)' ../java.log) reported lines, rc 0"
 
-      - name: the shadow jar, which is what gets published
+      # EVERY PORT'S PACKAGE, staged for the release (issue #27). Until now a
+      # release carried bonemesh.jar alone. ci/package-impl.sh is the single
+      # source of truth for what each port publishes and runs by hand; each of
+      # its builds must already produce exactly its declared names.
+      #
+      # On EVERY build, not only on tags: packaging exercised once per release
+      # breaks at release time, the worst moment to learn it.
+      - name: every port's package, staged for the release
         run: |
           set -o pipefail
-          cd src/java
-          rc=0
-          timeout 1200 bash ./gradlew --no-daemon --console=plain clean test shadowJar \
-            > ../../jar.log 2>&1 || rc=$?
-          if [ "$rc" = 124 ]; then echo "gradle did not answer in 1200s"; exit 1; fi
-          [ "$rc" = 0 ] || { echo "gradle rc=$rc"; grep -E "^(error|FAILURE)" ../../jar.log | head -10; exit 1; }
-          n=0
-          for j in build/libs/*.jar; do
-            [ -f "$j" ] || continue
-            echo "$(basename "$j") $(wc -c < "$j" | tr -d ' ') bytes sha256=$(sha256 -q "$j")"
-            n=$((n + 1))
+          cd src || exit 1
+          # Every port packages, judged against a list package-impl.sh does
+          # not write: the ports are the directories with a reaper tenant, less
+          # spec (no port) and go (a module, served from its tag). --list and
+          # --expect share one declaration, so a port dropped from it would
+          # otherwise drop out of both checks below together.
+          # (Matched with `case`, not `| grep -q`: under pipefail, grep -q
+          # quitting at its first match can fail the pipeline by SIGPIPE.)
+          listed=" $(sh ci/package-impl.sh --list | tr '\n' ' ') "
+          for t in */.reaper.toml; do
+            p=${t%/.reaper.toml}
+            case "$p" in spec|go) continue ;; esac
+            case "$listed" in *" $p "*) ;; *) echo "REFUSED: the $p port publishes no package"; exit 1 ;; esac
           done
-          [ "$n" -ge 1 ] || { echo "shadowJar produced no jar"; exit 1; }
+          rm -rf ../dist && mkdir -p ../dist
+          for impl in $(sh ci/package-impl.sh --list); do
+            rc=0
+            timeout 1800 sh ci/package-impl.sh "$impl" ../dist > "../pkg-$impl.log" 2>&1 || rc=$?
+            if [ "$rc" = 124 ]; then echo "$impl: packaging did not answer in 1800s"; exit 1; fi
+            [ "$rc" = 0 ] || { echo "$impl: packaging rc=$rc"; tail -20 "../pkg-$impl.log"; exit 1; }
+            echo "$impl: packaged"
+          done
+          # The whole staged set against the whole declaration. `ls -A` so a
+          # stray dotfile is refused; the attach loop's `../dist/*` would skip it.
+          want=$(sh ci/package-impl.sh --expect | sort)
+          got=$(cd ../dist && ls -A | sort)
+          if [ "$want" != "$got" ]; then
+            echo "REFUSED: the staged artifacts are not the declared ones"
+            echo "declared:"; printf '%s\n' "$want" | sed 's/^/  /'
+            echo "staged:";   printf '%s\n' "$got"  | sed 's/^/  /'
+            exit 1
+          fi
+          echo "staged $(printf '%s\n' "$got" | wc -l | tr -d ' ') artifact(s):"
+          for f in ../dist/*; do
+            echo "  $(basename "$f") $(wc -c < "$f" | tr -d ' ') bytes sha256=$(sha256 -q "$f")"
+          done
 
       # THE AUTHORITY ON WHAT A RELEASE TAG LOOKS LIKE, and the backstop if the
       # trigger ever lets something else through: the `case` below accepts only
@@ -348,7 +395,7 @@ jobs:
       # reqPackageAccess -- and it is the same token rumor's tag-pipeline has
       # created every one of its releases with. The destination that is
       # correct is also the one that works without a person's credential.
-      - name: on a tag, create the release and attach the jar
+      - name: on a tag, create the release and attach every package
         if: startsWith(github.ref, 'refs/tags/')
         env:
           RELEASE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -372,19 +419,23 @@ jobs:
           # Two checksum conventions over the same files is one more than a
           # reader needs, and the old one produced a .sha256 whose own name
           # was the only thing saying what it covered.
-          rm -rf ../dist && mkdir -p ../dist
-          n=0
-          for j in java/build/libs/*.jar; do
-            [ -f "$j" ] || continue
-            cp "$j" "../dist/$(basename "$j")" || exit 1
-            n=$((n + 1))
-          done
-          [ "$n" -ge 1 ] || { echo "the gradle build produced no jar to attach"; exit 1; }
+          #
+          # dist/ WAS STAGED AND CHECKED by the packaging step and is
+          # deliberately not rebuilt here: re-assembling its own inputs is what
+          # let this step publish the jar and nothing else, and it would make
+          # that step's check decorative.
+          [ -d ../dist ] || { echo "no staged artifacts at ../dist"; exit 1; }
+          [ ! -e ../dist/SHA256SUMS ] || { echo "../dist already holds a SHA256SUMS"; exit 1; }
+          n=$(ls -A ../dist | wc -l | tr -d ' ')
+          [ "$n" -ge 1 ] || { echo "the staging directory is empty"; exit 1; }
           # SHA256SUMS IS WRITTEN OUTSIDE dist AND MOVED IN. The redirection
           # is opened before the subshell changes directory, so writing it
           # straight into dist/ would create the file first and the glob would
           # then checksum the checksum file.
-          (cd ../dist && sha256 -r -- *) > ../SHA256SUMS || { echo "could not checksum the staged files"; exit 1; }
+          # sha256sum, not `sha256 -r`: the latter separates hash and name with
+          # one space, which GNU `sha256sum -c` and `shasum -c` refuse as
+          # improperly formatted, so a Linux downloader could not check it.
+          (cd ../dist && sha256sum -- *) > ../SHA256SUMS || { echo "could not checksum the staged files"; exit 1; }
           mv ../SHA256SUMS ../dist/SHA256SUMS
           echo "staged $n file(s) and SHA256SUMS:"
           cat ../dist/SHA256SUMS
@@ -439,15 +490,23 @@ jobs:
           got=$(jq -r '[.assets[].name] | sort | join(" ")' < ../rel2.json)
           want=$(cd ../dist && for g in *; do echo "$g"; done | sort | tr '\n' ' ' | sed 's/ $//')
           [ "$got" = "$want" ] || { echo "REFUSED: release $tag carries [$got] and this run attached [$want]"; exit 1; }
+          # And against the declaration itself, not only this run's staging:
+          # the forge is the independent witness that every port is there.
+          declared=$({ sh ci/package-impl.sh --expect "$ver"; echo SHA256SUMS; } | sort | tr '\n' ' ' | sed 's/ $//')
+          [ "$got" = "$declared" ] || { echo "REFUSED: release $tag carries [$got] and package-impl.sh declares [$declared]"; exit 1; }
           echo "asserted: release $tag carries exactly $((n + 1)) asset(s): $got"
 
-          # ANONYMOUS READ-BACK OF ONE BYTE STREAM, because the assert above is
-          # the forge agreeing with itself about names. This is the download a
-          # person actually performs, and it is checked against the file that
-          # was built.
-          first=$(jq -r '[.assets[] | select(.name != "SHA256SUMS")] | sort_by(.name) | .[0].browser_download_url' < ../rel2.json)
-          fname=$(basename "$first")
-          got=$(timeout 300 curl -sS -L -o "../fetched-$fname" -w '%{http_code}' "$first")
-          [ "$got" = 200 ] || { echo "downloading $fname anonymously answered $got"; exit 1; }
-          cmp -s "../dist/$fname" "../fetched-$fname" || { echo "the served asset is not the file this run built"; exit 1; }
-          echo "read back anonymously -> $got, $fname byte-identical to the build"
+          # ANONYMOUS READ-BACK OF EVERY BYTE STREAM, because the asserts above
+          # are the forge agreeing with itself about names. This is the
+          # download a person actually performs, checked against the file that
+          # was built -- every asset, SHA256SUMS included, now that there are
+          # seven ports' worth of them rather than one jar.
+          mkdir -p ../fetched
+          jq -r '.assets[] | "\(.name) \(.browser_download_url)"' < ../rel2.json | while read -r fname url; do
+            got=$(timeout 300 curl -sS -L -o "../fetched/$fname" -w '%{http_code}' "$url")
+            [ "$got" = 200 ] || { echo "downloading $fname anonymously answered $got"; exit 1; }
+            cmp -s "../dist/$fname" "../fetched/$fname" || { echo "the served $fname is not the file this run built"; exit 1; }
+            echo "read back anonymously -> $got, $fname byte-identical to the build"
+          done || exit 1
+          # The check a downloader runs, over what was served.
+          (cd ../fetched && sha256sum -c SHA256SUMS) || { echo "the served files do not match the served SHA256SUMS"; exit 1; }

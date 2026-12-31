@@ -290,7 +290,9 @@ language-level concurrency).
 3. **Conformance-runner language** (Rust or Go) — decided at Phase 2 start.
 4. **Publishing cadence**: dev removed the Maven Central workflow; decide
    per-ecosystem publishing (Maven, crates.io, npm, hex.pm, Packagist, Go
-   module path) at first v3 release, not before.
+   module path) at first v3 release, not before. Every release now attaches
+   each port's package (issue #27); which registries to publish to is still
+   open, and [releasing.md](releasing.md) lists what each one needs.
 5. **End-to-end payload protection** (signing/encrypting relayed payloads
    against untrusted relays): resolved as out of scope for v3 (decisions.md
    #30). The message format still leaves room for it in a later major version.

@@ -3,6 +3,9 @@ name = "bonemesh"
 version = "3.5.0"
 edition = "2021"
 description = "BoneMesh v3 — Rust implementation"
+repository = "https://forge.axonibyte.com/axonibyte/bonemesh"
+# The repository's LICENSE, which cargo copies into the packaged crate.
+license-file = "../LICENSE"
 
 [dependencies]
 serde = "1"
