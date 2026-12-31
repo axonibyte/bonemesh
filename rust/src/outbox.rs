@@ -14,7 +14,6 @@
 //! message while `queued_bytes` is at or over BONEMESH_SEND_HWM_BYTES.
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -31,6 +30,8 @@ struct State {
     queued: i64,
     /// No further pushes; close once drained.
     closing: bool,
+    /// When a closing writer stops waiting for the peer and gives up.
+    flush_deadline: Option<Instant>,
     /// The writer has stopped; nothing more will be written.
     dead: bool,
     /// The writer thread has exited.
@@ -98,36 +99,20 @@ impl Outbox {
     /// Stops further pushes and shuts the socket once what is already queued has
     /// been written -- or after FLUSH_DEADLINE, so a peer that never reads cannot
     /// hold it open. Does not wait.
+    ///
+    /// The writer enforces the deadline itself, between bounded waits
+    /// (sockets::write_all_until). It used to be another thread's `shutdown`
+    /// that unblocked a writer stuck in `write_all`, which works on Unix and not
+    /// on Windows, where the writer stayed stuck.
     pub(crate) fn close_after_flush(&self) {
         let (m, cv) = &*self.shared;
-        {
-            let mut st = m.lock().unwrap();
-            if st.closing {
-                return;
-            }
-            st.closing = true;
-            cv.notify_all();
+        let mut st = m.lock().unwrap();
+        if st.closing {
+            return;
         }
-        let shared = self.shared.clone();
-        let stream = match self.stream.try_clone() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        thread::spawn(move || {
-            let (m, cv) = &*shared;
-            let deadline = Instant::now() + FLUSH_DEADLINE;
-            let mut st = m.lock().unwrap();
-            while !st.finished {
-                let now = Instant::now();
-                if now >= deadline {
-                    drop(st);
-                    // Unblocks a writer stuck in write_all.
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return;
-                }
-                st = cv.wait_timeout(st, deadline - now).unwrap().0;
-            }
-        });
+        st.closing = true;
+        st.flush_deadline = Some(Instant::now() + FLUSH_DEADLINE);
+        cv.notify_all();
     }
 
     /// Whether a deliberate close has begun. The read loop checks it before
@@ -140,7 +125,9 @@ impl Outbox {
     }
 
     /// Shuts the socket now, discarding anything queued: for a link that lost a
-    /// dial tiebreak, where there is nothing to deliver.
+    /// dial tiebreak, where there is nothing to deliver. The writer sees `dead`
+    /// within one wait slice even when a send is in progress, and stops; the
+    /// shutdown here is for the read side and the peer.
     pub(crate) fn destroy(&self) {
         let (m, cv) = &*self.shared;
         {
@@ -185,7 +172,13 @@ impl Outbox {
     }
 }
 
-fn run(shared: Arc<(Mutex<State>, Condvar)>, mut w: TcpStream) {
+// Whether the writer should stop now, mid-frame if need be: the link was
+// destroyed, or it is closing and its flush deadline has passed.
+fn give_up(st: &State) -> bool {
+    st.dead || st.flush_deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+fn run(shared: Arc<(Mutex<State>, Condvar)>, w: TcpStream) {
     let (m, cv) = &*shared;
     loop {
         let next = {
@@ -193,7 +186,7 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, mut w: TcpStream) {
             while held(&st) || (st.q.is_empty() && !st.closing && !st.dead) {
                 st = cv.wait(st).unwrap();
             }
-            if st.dead || st.q.is_empty() {
+            if give_up(&st) || st.q.is_empty() {
                 None
             } else {
                 st.q.pop_front()
@@ -201,7 +194,7 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>, mut w: TcpStream) {
         };
         let ok = match next {
             Some(bytes) => {
-                let ok = w.write_all(&bytes).and_then(|_| w.flush()).is_ok();
+                let ok = crate::sockets::write_all_until(&w, &bytes, &mut || give_up(&m.lock().unwrap())).is_ok();
                 m.lock().unwrap().queued -= bytes.len() as i64;
                 ok
             }

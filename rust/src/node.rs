@@ -1985,6 +1985,30 @@ mod sendlock_tests {
             start.elapsed()
         );
     }
+
+    // destroy() stops a writer that is mid-send to a peer that never reads, at
+    // once rather than at any deadline. Unix would also stop it through the
+    // socket shutdown destroy() does; Windows only through the writer noticing.
+    #[test]
+    fn destroy_stops_a_writer_stuck_on_a_peer_that_never_reads() {
+        let i = inner("self");
+        let (near, _far) = pair();
+        let r = BufReader::new(near.try_clone().unwrap());
+        register(&i, "peer", near, r, transport(), true, "");
+        let link = i.links.lock().unwrap().get("peer").cloned().unwrap();
+        let big = "y".repeat(30_000);
+        for _ in 0..200 {
+            send_to_link(&i, "peer", &message::data("cccccccccccccccccccccccccccccccc", "self", "peer", 8, json!(big)));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(!link.lock().unwrap().out.finished(), "the writer had already stopped; the test proves nothing");
+        let start = Instant::now();
+        link.lock().unwrap().out.destroy();
+        while !link.lock().unwrap().out.finished() {
+            assert!(start.elapsed() < Duration::from_secs(2), "writer still alive {:?} after destroy", start.elapsed());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 #[cfg(test)]

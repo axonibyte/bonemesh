@@ -34,6 +34,9 @@ const WSAEPROTONOSUPPORT: i32 = 10043;
 const WSAEPROTOTYPE: i32 = 10041;
 const WSAEINVAL: i32 = 10022;
 const HANDLE_FLAG_INHERIT: u32 = 0x01;
+const WSA_IO_PENDING: i32 = 997;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x102;
 
 // SOMAXCONN_HINT(N) is -N: "the backlog value will be N, adjusted to be within
 // the range (200, 65535)" (listen, winsock2.h). A plain 65535 is instead
@@ -54,11 +57,160 @@ extern "system" {
     pub(super) fn getsockopt(s: Socket, level: c_int, name: c_int, value: *mut c_char, len: *mut c_int) -> c_int;
     fn bind(s: Socket, addr: *const c_void, len: c_int) -> c_int;
     fn listen(s: Socket, backlog: c_int) -> c_int;
+    fn WSASend(
+        s: Socket,
+        bufs: *const WsaBuf,
+        count: u32,
+        sent: *mut u32,
+        flags: u32,
+        overlapped: *mut Overlapped,
+        completion: *const c_void,
+    ) -> c_int;
+    fn WSAGetOverlappedResult(
+        s: Socket,
+        overlapped: *mut Overlapped,
+        transferred: *mut u32,
+        wait: i32,
+        flags: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> *mut c_void;
+    fn ResetEvent(event: *mut c_void) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+    fn CancelIoEx(handle: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+// WSABUF (ws2def.h).
+#[repr(C)]
+struct WsaBuf {
+    len: u32,
+    buf: *mut c_char,
+}
+
+// OVERLAPPED / WSAOVERLAPPED (minwinbase.h): Internal, InternalHigh, the
+// Offset/OffsetHigh pair (a union with a pointer, the same size and alignment
+// here because it follows two pointer-sized fields), and hEvent.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: *mut c_void,
+}
+
+// A manual-reset event, closed on drop.
+struct Event(*mut c_void);
+
+impl Event {
+    fn new() -> io::Result<Event> {
+        // SAFETY: null attributes and name, integer flags; returns a new handle
+        // or null.
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if h.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Event(h))
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and open, and nothing waits on it any more:
+        // every send that used it has completed before write_all_until returns.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+// An overlapped send of what remains, then a wait for its completion in slices,
+// asking between them whether to give up. A blocking send cannot be used: it
+// "will block until all of the application buffer contents have been consumed"
+// (WSASend), and Wine does not wake it for a shutdown from another thread. An
+// overlapped send never blocks this thread, and on a give-up it is canceled
+// with CancelIoEx and waited for, so the system is done with the buffer before
+// it is released. The socket stays blocking for the reader: "for sockets with
+// the overlapped attribute, WSASend uses overlapped I/O unless both lpOverlapped
+// and lpCompletionRoutine are NULL", whatever the blocking mode, and std
+// creates (and duplicates) every socket with WSA_FLAG_OVERLAPPED, as tcp_socket
+// does above.
+pub(super) fn write_all_until(stream: &TcpStream, mut buf: &[u8], give_up: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    let s = stream.as_raw_socket() as Socket;
+    let event = Event::new()?;
+    let slice_ms = super::WRITE_WAIT_SLICE.as_millis() as u32;
+    while !buf.is_empty() {
+        let wsabuf = WsaBuf { len: buf.len().min(u32::MAX as usize) as u32, buf: buf.as_ptr() as *mut c_char };
+        let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: event.0 };
+        // SAFETY: the event is ours and open.
+        if unsafe { ResetEvent(event.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `wsabuf` points into `buf`, and `ov` is a zeroed OVERLAPPED
+        // with our event; both stay alive and untouched until the operation has
+        // completed, which is waited for below on every path. WSASend only reads
+        // the buffer. The byte count is null, as the docs advise with overlapped
+        // I/O; it comes from WSAGetOverlappedResult instead.
+        let r = unsafe { WSASend(s, &wsabuf, 1, std::ptr::null_mut(), 0, &mut ov, std::ptr::null()) };
+        if r == SOCKET_ERROR {
+            let e = last_error();
+            if e.raw_os_error() != Some(WSA_IO_PENDING) {
+                return Err(e); // not started, so nothing to wait for
+            }
+            let mut canceled = false;
+            loop {
+                // SAFETY: waits on our open event, for at most one slice.
+                let w = unsafe { WaitForSingleObject(event.0, slice_ms) };
+                if w == WAIT_OBJECT_0 {
+                    break;
+                }
+                if w != WAIT_TIMEOUT || give_up() {
+                    // SAFETY: cancels only the send that `ov` identifies, issued
+                    // on this socket handle by this process. If it has already
+                    // completed, this fails with ERROR_NOT_FOUND, which is fine:
+                    // the result below is read either way.
+                    unsafe { CancelIoEx(s as *mut c_void, &mut ov) };
+                    canceled = true;
+                    break;
+                }
+            }
+            let (mut sent, mut flags) = (0u32, 0u32);
+            // SAFETY: fWait is TRUE, so this returns only once the send has
+            // completed (normally, canceled or failed); after that the system no
+            // longer uses `ov` or the buffer.
+            let ok = unsafe { WSAGetOverlappedResult(s, &mut ov, &mut sent, 1, &mut flags) };
+            if ok == 0 {
+                return Err(last_error()); // WSA_OPERATION_ABORTED after a cancel
+            }
+            if canceled {
+                return Err(super::gave_up()); // it finished anyway; still giving up
+            }
+            buf = advance(buf, sent)?;
+        } else {
+            let (mut sent, mut flags) = (0u32, 0u32);
+            // SAFETY: the send completed at once; this only reads its result.
+            let ok = unsafe { WSAGetOverlappedResult(s, &mut ov, &mut sent, 0, &mut flags) };
+            if ok == 0 {
+                return Err(last_error());
+            }
+            buf = advance(buf, sent)?;
+        }
+    }
+    Ok(())
+}
+
+// What remains after a send that took `sent` bytes. A stream socket's send
+// normally takes everything; a short one is continued from where it stopped,
+// and one that took nothing is an error rather than a loop.
+fn advance(buf: &[u8], sent: u32) -> io::Result<&[u8]> {
+    match sent as usize {
+        0 => Err(io::Error::from(io::ErrorKind::WriteZero)),
+        n => Ok(&buf[n.min(buf.len())..]),
+    }
 }
 
 // The three errors §3.1 names as "this host has no IPv6", in Winsock's numbering

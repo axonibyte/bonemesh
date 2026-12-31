@@ -66,6 +66,29 @@ pub(crate) fn tune(stream: &TcpStream) -> io::Result<()> {
     sys::clear_keepalive(stream)
 }
 
+/// How long the writer waits for a full socket to take more before it checks
+/// again whether it should give up (a closed link past its flush deadline, or a
+/// destroyed one). The longest a give-up can lag.
+pub(crate) const WRITE_WAIT_SLICE: Duration = Duration::from_millis(100);
+
+/// Writes all of `buf` to `stream`, never blocking for longer than
+/// [`WRITE_WAIT_SLICE`] at a time, and asks `give_up` between waits: true stops
+/// with `TimedOut`, possibly partway through `buf`. That is only for a link
+/// being torn down. A peer that is slow but still reading is waited for as long
+/// as it takes, because nothing here times a write out on its own.
+///
+/// The writer used to block in `write_all` and rely on another thread's
+/// `shutdown` to unblock it at the deadline. Unix kernels wake a blocked send
+/// that way; Windows (Wine, at least) does not, so a closed link's writer stayed
+/// stuck on a peer that never read.
+pub(crate) fn write_all_until(stream: &TcpStream, buf: &[u8], give_up: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    sys::write_all_until(stream, buf, give_up)
+}
+
+fn gave_up() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "writer gave up on a link being torn down")
+}
+
 /// Dials `host:port`: resolves it, then tries each address in the resolver's
 /// order, one at a time, all under one [`DIAL_BUDGET`]. The returned stream is
 /// already [`tune`]d.

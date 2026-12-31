@@ -167,6 +167,75 @@ pub(super) fn clear_keepalive(stream: &TcpStream) -> io::Result<()> {
     set_int_opt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0)
 }
 
+// MSG_NOSIGNAL where the platform has it, as std's own writes use: a peer that
+// has gone must surface as EPIPE, not as a SIGPIPE to the whole process.
+// MSG_DONTWAIT makes this one send non-blocking without touching the socket's
+// mode, which the reader shares (try_clone dups the same file description).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const SEND_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+const SEND_FLAGS: c_int = libc::MSG_DONTWAIT;
+
+// Non-blocking sends, and poll(POLLOUT) for at most one slice whenever the
+// socket is full. A send takes as much as fits and says how much that was, so
+// a frame is never cut or repeated on a link that stays up.
+pub(super) fn write_all_until(stream: &TcpStream, mut buf: &[u8], give_up: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    let fd = stream.as_raw_fd();
+    let slice_ms = super::WRITE_WAIT_SLICE.as_millis() as c_int;
+    while !buf.is_empty() {
+        // SAFETY: send reads at most buf.len() bytes from buf, which is borrowed
+        // and alive for the call.
+        let n = unsafe { libc::send(fd, buf.as_ptr() as *const c_void, buf.len(), SEND_FLAGS) };
+        if n > 0 {
+            buf = &buf[n as usize..];
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {}
+            _ => return Err(e),
+        }
+        // Full: wait for room one slice at a time, asking between slices.
+        loop {
+            if give_up() {
+                return Err(super::gave_up());
+            }
+            let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            // SAFETY: poll reads and writes exactly one pollfd, `p`, alive for
+            // the call.
+            let r = unsafe { libc::poll(&mut p, 1, slice_ms) };
+            if r > 0 {
+                break; // writable, or an error or hangup the next send reports
+            }
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
