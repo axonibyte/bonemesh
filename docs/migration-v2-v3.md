@@ -115,8 +115,21 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   duplicates removed, IPv6 addresses first, then IPv4, each group ascending by
   address bytes. A literal address is still dialed as the one address. A peer
   address names one node, so nothing is lost by not following DNS
-  round-robin. Elixir now asks for both families in one `getaddrinfo` call
-  (OTP's `:net.getaddrinfo/1`) where it made one call per family.
+  round-robin. Elixir still asks for each family in its own lookup: one
+  `:net.getaddrinfo/1` call, tried during this work, lost `::1` where a host
+  has IPv6 only on loopback (D42).
+
+- **Every port is tested on Windows (issue #20).** Each port's tenant runs its
+  unit suite a second time as a Windows program under Wine 10. That found
+  six defects, now fixed: Java's link writer could not give up on a peer
+  that never reads, and read a byte per system call (D40); Python could not
+  dial an IPv6 literal (D41); an Elixir node could not start, because OTP on
+  Windows refuses the named V6ONLY option (D43); PHP's bounded name lookup
+  waited for a hung resolver on Windows (D44); and PHP's no-IPv6 fallback
+  had no Windows error codes. Elixir's run also found that a closed link's
+  socket outlived the flush deadline behind a peer that never reads, on every
+  platform (D45). Wine runs Winsock over the host's sockets, so
+  this proves each port's Windows code paths, not a Windows kernel's quirks.
 
 - **Go requests a backlog of 65535 on every platform.** Go's `net` package
   takes no backlog, so it asked for 128 where it could not read the host
