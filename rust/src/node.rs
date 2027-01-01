@@ -2575,10 +2575,17 @@ mod keylog_tests {
     // write, so a permissive creation mode cannot be hidden by a restrictive
     // umask on the machine running the suite. The umask is process-wide: files
     // other tests create meanwhile are more open than usual, which nothing
-    // here asserts on. Unix only; Windows has no file mode.
-    #[cfg(unix)]
+    // here asserts on. Unix only; Windows has no file mode, so there the test is
+    // ignored by name and reported as such rather than compiled out.
     #[test]
+    #[cfg_attr(not(unix), ignore = "Windows has no POSIX file mode to check")]
     fn the_key_log_is_created_owner_only() {
+        #[cfg(unix)]
+        key_log_mode();
+    }
+
+    #[cfg(unix)]
+    fn key_log_mode() {
         use std::os::unix::fs::PermissionsExt;
         struct Umask(libc::mode_t);
         impl Drop for Umask {
