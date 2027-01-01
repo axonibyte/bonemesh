@@ -51,3 +51,9 @@ the other five languages, is in
 otherwise `::` with `IPV6_V6ONLY` cleared, falling back to `0.0.0.0` only on a
 host without IPv6 ([`../spec/protocol.md`](../spec/protocol.md) §3.1). The
 interop driver's `--listen-host H` sets it on `listen`, `connect` and `mesh`.
+
+A PHP built without IPv6 support (no `AF_INET6`, as on the FreeBSD CI runner)
+counts as a host without IPv6: an unset listen host binds `0.0.0.0`, an
+explicit `::` fails, and a dial skips IPv6 addresses, saying so. IPv6 literals
+are still read as literals there: the node parses addresses itself rather than
+with `inet_pton`, which on such a PHP reads no IPv6 at all.

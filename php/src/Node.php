@@ -152,19 +152,106 @@ final class Node
     }
 
     // Reads a listen host per protocol.md §3.1: a literal IPv4 or IPv6 address,
-    // never a name, with no brackets, no zone and not IPv4-mapped. inet_pton
-    // never resolves, and refuses brackets, zones, spaces, shorthand IPv4 (127.1)
-    // and leading zeros; a mapped address (::ffff:a.b.c.d, ten zero bytes then
-    // ff ff) is refused here. Returns the packed address, or throws.
+    // never a name, with no brackets, no zone and not IPv4-mapped. parseIp never
+    // resolves, and refuses brackets, zones, spaces, shorthand IPv4 (127.1) and
+    // leading zeros; a mapped address (::ffff:a.b.c.d, ten zero bytes then ff ff)
+    // is refused here. Returns the packed address, or throws.
     private static function listenAddress(string $host): string
     {
-        $packed = @inet_pton($host);
-        if ($packed === false || (strlen($packed) === 16 && str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff"))) {
+        $packed = self::parseIp($host);
+        if ($packed === null || (strlen($packed) === 16 && str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff"))) {
             throw new \InvalidArgumentException(
                 "listen host \"$host\" is not a literal IP address (protocol.md 3.1: a listen host is never resolved)"
             );
         }
         return $packed;
+    }
+
+    // A literal IP address as its packed bytes (4 for IPv4, 16 for IPv6), or
+    // null for anything else. Pure PHP, NOT inet_pton: a PHP built without IPv6
+    // support (HAVE_IPV6 undefined, as on the FreeBSD CI runner) has an inet_pton
+    // that refuses every IPv6 literal, and §3.1 must still read `::` as one
+    // there. IPv4 is exactly four decimal parts, each 0-255 with no leading
+    // zero. IPv6 is RFC 4291 §2.2 text: eight groups of one to four hex digits,
+    // or fewer around a single `::`, the last 32 bits optionally written as
+    // such an IPv4 address. No brackets, zone or space is part of either.
+    private static function parseIp(string $s): ?string
+    {
+        $v4 = static function (string $t): ?string {
+            $parts = explode('.', $t);
+            if (count($parts) !== 4) {
+                return null;
+            }
+            $out = '';
+            foreach ($parts as $p) {
+                if (preg_match('/^(0|[1-9][0-9]{0,2})$/D', $p) !== 1 || (int) $p > 255) {
+                    return null;
+                }
+                $out .= chr((int) $p);
+            }
+            return $out;
+        };
+        if (!str_contains($s, ':')) {
+            return $v4($s);
+        }
+        if (preg_match('/^[0-9A-Fa-f:.]+$/D', $s) !== 1) {
+            return null;
+        }
+        // Split at the first `::`. A second `::`, or `:::`, leaves an empty
+        // group on one side, which the group check below refuses.
+        $split = static fn (string $side): array => $side === '' ? [] : explode(':', $side);
+        if (str_contains($s, '::')) {
+            [$l, $r] = explode('::', $s, 2);
+            [$left, $right] = [$split($l), $split($r)];
+        } else {
+            [$left, $right] = [explode(':', $s), null];
+        }
+        // Only the very last group may be an IPv4 address: the last of the
+        // right side, or of the whole address when there is no `::`.
+        $tail = '';
+        $last = $right === null ? $left : $right;
+        if ($last !== [] && str_contains(end($last), '.')) {
+            $tail = $v4(array_pop($last));
+            if ($tail === null) {
+                return null;
+            }
+            if ($right === null) {
+                $left = $last;
+            } else {
+                $right = $last;
+            }
+        }
+        $hex = static function (array $groups): ?string {
+            $out = '';
+            foreach ($groups as $g) {
+                if (preg_match('/^[0-9A-Fa-f]{1,4}$/D', $g) !== 1) {
+                    return null;
+                }
+                $out .= pack('n', hexdec($g));
+            }
+            return $out;
+        };
+        $lb = $hex($left);
+        $rb = $right === null ? '' : $hex($right);
+        if ($lb === null || $rb === null) {
+            return null;
+        }
+        $have = strlen($lb) + strlen($rb) + strlen($tail);
+        if ($right === null) {
+            return $have === 16 ? $lb . $tail : null;
+        }
+        // `::` stands for one or more zero groups.
+        return $have <= 14 ? $lb . str_repeat("\0", 16 - $have) . $rb . $tail : null;
+    }
+
+    // Whether this PHP can make an IPv6 socket: one built without IPv6 support
+    // defines no AF_INET6. $ipv6Build overrides it, for the tests of the
+    // no-IPv6 path on a PHP that has IPv6.
+    private static ?bool $ipv6Build = null;
+
+    private static function ipv6Build(): bool
+    {
+        return self::$ipv6Build ?? defined('AF_INET6');
     }
 
     // Whether a failed bind of `::` means the host has no IPv6: EAFNOSUPPORT,
@@ -191,7 +278,7 @@ final class Node
             $host = substr($host, 1, -1);
         }
         $v6 = str_contains($host, ':');
-        if ($v6 && !($hasV6 ?? defined('AF_INET6'))) {
+        if ($v6 && !($hasV6 ?? self::ipv6Build())) {
             return [false, SOCKET_EAFNOSUPPORT, 'this PHP was built without IPv6 support'];
         }
         $s = @socket_create($v6 ? constant('AF_INET6') : AF_INET, SOCK_STREAM, SOL_TCP);
@@ -261,6 +348,11 @@ final class Node
                 $tried[] = "$addr: the 5 s dial deadline passed";
                 break;
             }
+            if (str_contains($addr, ':') && !self::ipv6Build()) {
+                // Not an attempt: this PHP cannot make the socket at all.
+                $tried[] = "$addr: this PHP was built without IPv6 support";
+                continue;
+            }
             [$sock, $errno, $errstr] = ($connect ?? [self::class, 'connectStream'])($addr, $port, $left);
             if ($sock === false) {
                 $tried[] = "$addr: $errstr ($errno)";
@@ -287,7 +379,7 @@ final class Node
     {
         $out = array_values(array_unique($addrs));
         $key = static function (string $a): string {
-            $packed = (string) @inet_pton(explode('%', $a, 2)[0]);
+            $packed = (string) self::parseIp(explode('%', $a, 2)[0]);
             return (strlen($packed) === 4 ? '1' : '0') . $packed;
         };
         usort($out, static fn (string $x, string $y): int => strcmp($key($x), $key($y)));
@@ -301,11 +393,14 @@ final class Node
     }
 
     // The lookup a child runs: getaddrinfo through ext/sockets, one address per
-    // line, in the order getaddrinfo returned them.
+    // line, in the order getaddrinfo returned them. A PHP built without IPv6
+    // support explains an IPv6 answer with no address at all (ext/sockets
+    // decodes AF_INET6 only under HAVE_IPV6), so such answers are left out: that
+    // PHP could not dial them either.
     private const RESOLVER = <<<'PHP'
         $r = @socket_addrinfo_lookup($argv[1], null, ['ai_socktype' => SOCK_STREAM]);
         if (!is_array($r) || $r === []) { fwrite(STDERR, "cannot resolve {$argv[1]}\n"); exit(1); }
-        foreach ($r as $ai) { $a = socket_addrinfo_explain($ai)['ai_addr']; echo $a['sin6_addr'] ?? $a['sin_addr'], "\n"; }
+        foreach ($r as $ai) { $a = socket_addrinfo_explain($ai)['ai_addr']; $x = $a['sin6_addr'] ?? $a['sin_addr'] ?? null; if ($x !== null) { echo $x, "\n"; } }
         PHP;
 
     // A host's addresses, in getaddrinfo's order, or a failure by $deadline.
@@ -318,7 +413,7 @@ final class Node
         if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
             $host = substr($host, 1, -1);
         }
-        if (@inet_pton($host) !== false) {
+        if (self::parseIp($host) !== null) {
             return [$host];
         }
         $cmd = $resolver ?? [PHP_BINARY, '-r', self::RESOLVER, '--', $host];
@@ -371,7 +466,7 @@ final class Node
             }
             usleep((int) (min($left, 0.01) * 1e6));
         }
-        $addrs = array_values(array_filter(array_map('trim', explode("\n", $got[1])), fn ($a) => @inet_pton($a) !== false));
+        $addrs = array_values(array_filter(array_map('trim', explode("\n", $got[1])), fn ($a) => self::parseIp(explode('%', $a, 2)[0]) !== null));
         if ($st['exitcode'] !== 0 || $addrs === []) {
             throw new \RuntimeException("connect failed to $host: " . (trim($got[2]) !== '' ? trim($got[2]) : 'the lookup returned no address'));
         }

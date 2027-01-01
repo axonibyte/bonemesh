@@ -62,7 +62,8 @@ function sk_host_has_ipv6(): bool
 {
     static $has = null;
     if ($has === null) {
-        $s = @stream_socket_server('tcp://[::1]:0');
+        // A PHP built without IPv6 support has none whatever the host has.
+        $s = defined('AF_INET6') ? @stream_socket_server('tcp://[::1]:0') : false;
         $has = $s !== false;
         if ($has) {
             fclose($s);
@@ -170,6 +171,77 @@ test('socket: a listen host is a literal IP address', function () {
     }
     foreach (SK_LISTEN_HOSTS_REFUSED as $h) {
         assertThrows(fn () => sk_static('listenAddress', [$h]), "listen host \"$h\" accepted");
+    }
+});
+
+// The literal parser on its own (pure PHP, so it reads IPv6 on a PHP built
+// without IPv6, whose inet_pton cannot). Packed bytes written out by hand.
+test('socket: the literal parser reads IPv4 and RFC 4291 IPv6 text, and nothing else', function () {
+    $z = str_repeat("\0", 16);
+    $ok = [
+        '127.0.0.1' => "\x7f\0\0\x01",
+        '0.0.0.0' => "\0\0\0\0",
+        '255.255.255.255' => "\xff\xff\xff\xff",
+        '::' => $z,
+        '::1' => substr($z, 0, 15) . "\x01",
+        '1::' => "\0\x01" . substr($z, 2),
+        '2001:DB8::1' => "\x20\x01\x0d\xb8" . str_repeat("\0", 11) . "\x01",
+        '2001:db8:0:0:0:0:0:1' => "\x20\x01\x0d\xb8" . str_repeat("\0", 11) . "\x01",
+        '1:2:3:4:5:6:1.2.3.4' => "\0\x01\0\x02\0\x03\0\x04\0\x05\0\x06\x01\x02\x03\x04",
+        '::1.2.3.4' => str_repeat("\0", 12) . "\x01\x02\x03\x04",
+        '::ffff:127.0.0.1' => str_repeat("\0", 10) . "\xff\xff\x7f\0\0\x01",
+        '1:2:3:4:5:6:7::' => "\0\x01\0\x02\0\x03\0\x04\0\x05\0\x06\0\x07\0\0",
+        'ffff:FFFF::' => "\xff\xff\xff\xff" . str_repeat("\0", 12),
+    ];
+    foreach ($ok as $text => $packed) {
+        assertEq(bin2hex($packed), bin2hex((string) sk_static('parseIp', [$text])), $text);
+    }
+    $bad = [
+        '', 'localhost', '127.1', '01.2.3.4', '1.2.3.256', '1.2.3.4.5', '1.2.3.', '.1.2.3', '1..2.3',
+        ' 127.0.0.1', '127.0.0.1 ', '[::1]', 'fe80::1%1', ':', ':::', '1::2::3', ':1::', '1:2', ':1:2:3:4:5:6:7',
+        '1:2:3:4:5:6:7:8:9', '1:2:3:4:5:6:7', '::1:2:3:4:5:6:7:8', '12345::', 'g::1', '1.2.3.4::',
+        '1.2.3.4:1::', '::1.2.3', '::01.2.3.4', '1:2:3:4:5:6:7:1.2.3.4', '0x1::', '+1::', '1:2:3:4:5:6:7:8:',
+    ];
+    foreach ($bad as $text) {
+        assertNull(sk_static('parseIp', [$text]), "\"$text\" read as a literal");
+    }
+});
+
+// inet_pton reads no IPv6 on a PHP built without IPv6 support, which is how the
+// FreeBSD CI runner refused `::` as a listen host and looked `::1` up as a name.
+// A PHP with IPv6 cannot show that, so the guard is on the source: no call to
+// it in the node, comment lines aside (ext/tokenizer is not loaded everywhere,
+// so comments are told apart by the `//` the file uses for every one).
+test('socket: the node never calls inet_pton', function () {
+    foreach (file(__DIR__ . '/../src/Node.php') as $n => $line) {
+        if (str_starts_with(ltrim($line), '//')) {
+            continue;
+        }
+        assertTrue(!preg_match('/\binet_pton\s*\(/', $line), 'Node.php line ' . ($n + 1) . ' calls inet_pton: ' . trim($line));
+    }
+});
+
+// A second oracle where one exists: this PHP's own inet_pton, on a PHP built
+// with IPv6. Seeded, and replayable with BM_PARSEIP_SEED.
+test('socket: the literal parser agrees with inet_pton on generated text', function () {
+    if (!defined('AF_INET6')) {
+        skipTest('this PHP was built without IPv6 support, so its inet_pton reads no IPv6 and cannot be the oracle');
+    }
+    $seed = (int) (getenv('BM_PARSEIP_SEED') ?: random_int(1, PHP_INT_MAX));
+    fwrite(STDOUT, "  (seed $seed; replay with BM_PARSEIP_SEED=$seed)\n");
+    $rng = new \Random\Randomizer(new \Random\Engine\Xoshiro256StarStar($seed));
+    $atoms = ['0', '1', 'f', 'FF', '00', '0000', '12345', 'abcd', ':', ':', '::', '.', '1.2.3.4', '255', '256', '01', 'g', ' ', '%1', '[', ']'];
+    for ($i = 0; $i < 20000; $i++) {
+        $text = '';
+        $n = $rng->getInt(1, 12);
+        for ($k = 0; $k < $n; $k++) {
+            $text .= $atoms[$rng->getInt(0, count($atoms) - 1)];
+        }
+        $theirs = @inet_pton($text);
+        $theirs = $theirs === false ? null : bin2hex($theirs);
+        $ours = sk_static('parseIp', [$text]);
+        $ours = $ours === null ? null : bin2hex($ours);
+        assertEq($theirs, $ours, "\"$text\" (seed $seed)");
     }
 });
 
@@ -438,11 +510,14 @@ test('socket: a name lookup that never answers ends the dial at 5 s', function (
 
 test('socket: a slow lookup leaves the connects only what remains of the 5 s', function () {
     $tried = [];
-    $slow = [PHP_BINARY, '-r', 'sleep(1); echo "127.0.0.1\n::1\n";'];
+    $slow = [PHP_BINARY, '-r', 'sleep(1); echo "127.0.0.1\n::1\n10.0.0.1\n";'];
     // Made outside the arrow function, which would capture $tried by value.
     $refuse = sk_refuser($tried);
     assertThrows(fn () => sk_static('dial', ['slow.invalid', 7001, $refuse, $slow]));
-    assertEq(['::1', '127.0.0.1'], array_column($tried, 0), 'addresses tried, in the dial order');
+    // A PHP without IPv6 support cannot make the ::1 socket, so it is not an
+    // attempt there (asserted on its own below).
+    $want = defined('AF_INET6') ? ['::1', '10.0.0.1', '127.0.0.1'] : ['10.0.0.1', '127.0.0.1'];
+    assertEq($want, array_column($tried, 0), 'addresses tried, in the dial order');
     // At least the 1 s the lookup slept is gone from the first connect's time.
     assertTrue($tried[0][1] > 0 && $tried[0][1] <= 4.0, sprintf('the first connect was given %.2f s', $tried[0][1]));
     assertTrue($tried[1][1] <= $tried[0][1], 'the second connect was given a fresh timeout');
@@ -462,8 +537,84 @@ test('socket: dial tries the spec order of the lookup\'s set, one at a time', fu
     } catch (\RuntimeException $e) {
         $err = $e->getMessage();
     }
-    assertEq(['::1', '2001:db8::1', '2001:db8::2', '10.0.0.1', '192.0.2.2', '192.0.2.10'], array_column($tried, 0));
+    $v4 = ['10.0.0.1', '192.0.2.2', '192.0.2.10'];
+    if (defined('AF_INET6')) {
+        assertEq(array_merge(['::1', '2001:db8::1', '2001:db8::2'], $v4), array_column($tried, 0));
+    } else {
+        fwrite(STDOUT, "  (this PHP has no IPv6 support: only the IPv4 addresses are attempts)\n");
+        assertEq($v4, array_column($tried, 0));
+        assertTrue(str_contains($err, '2001:db8::1: this PHP was built without IPv6 support'), $err);
+    }
     assertTrue(str_contains($err, '192.0.2.10: refused by the seam'), $err);
+});
+
+// The order itself, on any build: a pure function of the set.
+test('socket: the dial order is IPv6 then IPv4, each by address bytes, duplicates removed', function () {
+    $given = ['192.0.2.2', '2001:db8::2', '192.0.2.10', '2001:DB8::1', '192.0.2.2', '10.0.0.1', '2001:db8::1', '::1', '::ffff:1.2.3.4'];
+    assertEq(
+        ['::1', '::ffff:1.2.3.4', '2001:DB8::1', '2001:db8::1', '2001:db8::2', '10.0.0.1', '192.0.2.2', '192.0.2.10'],
+        sk_static('dialOrder', [$given])
+    );
+});
+
+// The no-IPv6 build's side, driven on any PHP through the node's override, so a
+// PHP with IPv6 proves it too (the FreeBSD CI runner's PHP has none).
+function sk_without_ipv6_build(callable $fn)
+{
+    $p = new ReflectionProperty(Node::class, 'ipv6Build');
+    $p->setValue(null, false);
+    try {
+        return $fn();
+    } finally {
+        $p->setValue(null, null);
+    }
+}
+
+test('socket: a PHP without IPv6 support refuses an IPv6 literal dial cleanly, without a lookup', function () {
+    $tried = [];
+    $err = '';
+    sk_without_ipv6_build(function () use (&$tried, &$err) {
+        foreach (['::1', '[::1]'] as $host) {
+            try {
+                sk_static('dial', [$host, 7001, sk_refuser($tried), ['/nonexistent/resolver']]);
+            } catch (\RuntimeException $e) {
+                $err .= $e->getMessage() . "\n";
+            }
+        }
+    });
+    assertEq([], $tried, 'a connect was attempted');
+    assertEq(2, substr_count($err, '::1: this PHP was built without IPv6 support'), $err);
+    assertTrue(!str_contains($err, 'resolver'), $err);
+});
+
+test('socket: a PHP without IPv6 support dials only the IPv4 answers for a name', function () {
+    $tried = [];
+    $lookup = [PHP_BINARY, '-r', 'echo "2001:db8::1\n192.0.2.1\n";'];
+    $err = '';
+    sk_without_ipv6_build(function () use (&$tried, &$err, $lookup) {
+        try {
+            sk_static('dial', ['mixed.invalid', 7001, sk_refuser($tried), $lookup]);
+        } catch (\RuntimeException $e) {
+            $err = $e->getMessage();
+        }
+    });
+    assertEq(['192.0.2.1'], array_column($tried, 0));
+    assertTrue(str_contains($err, '2001:db8::1: this PHP was built without IPv6 support'), $err);
+});
+
+test('socket: a PHP without IPv6 support binds 0.0.0.0 for an unset host and refuses an explicit ::', function () {
+    $sock = sk_without_ipv6_build(fn () => sk_static('listen', [null, 0, [Node::class, 'bindListener']]));
+    assertTrue(str_starts_with(stream_socket_get_name($sock, false), '0.0.0.0:'), 'not bound to 0.0.0.0');
+    fclose($sock);
+    $msg = '';
+    sk_without_ipv6_build(function () use (&$msg) {
+        try {
+            sk_static('listen', ['::', 0, [Node::class, 'bindListener']]);
+        } catch (\RuntimeException $e) {
+            $msg = $e->getMessage();
+        }
+    });
+    assertTrue(str_contains($msg, 'listen failed on :: ') && str_contains($msg, 'without IPv6 support'), "explicit ::: '$msg'");
 });
 
 // The child's answer against getaddrinfo itself, asked in this process: the
@@ -471,11 +622,22 @@ test('socket: dial tries the spec order of the lookup\'s set, one at a time', fu
 // in an order neither /etc/hosts nor a sort gives on every host.
 test('socket: the lookup returns getaddrinfo\'s addresses in getaddrinfo\'s order', function () {
     $want = [];
+    $undecoded = 0;
     foreach (socket_addrinfo_lookup('localhost', null, ['ai_socktype' => SOCK_STREAM]) as $ai) {
-        $a = socket_addrinfo_explain($ai)['ai_addr'];
-        $want[] = $a['sin6_addr'] ?? $a['sin_addr'];
+        $e = socket_addrinfo_explain($ai);
+        $a = $e['ai_addr'];
+        if (isset($a['sin6_addr']) || isset($a['sin_addr'])) {
+            $want[] = $a['sin6_addr'] ?? $a['sin_addr'];
+        } else {
+            // A PHP without IPv6 support explains an AF_INET6 answer with no
+            // address; anything else undecoded is a fault, not a build trait.
+            assertTrue(!defined('AF_INET6') && $e['ai_family'] !== AF_INET, 'an answer with no address: ' . var_export($e, true));
+            $undecoded++;
+        }
     }
-    fwrite(STDOUT, '  (getaddrinfo: localhost -> ' . implode(', ', $want) . ")\n");
+    fwrite(STDOUT, '  (getaddrinfo: localhost -> ' . implode(', ', $want)
+        . ($undecoded > 0 ? "; $undecoded IPv6 answer(s) this PHP cannot decode, left out" : '') . ")\n");
+    assertTrue($want !== [], 'localhost resolved to no address this PHP can use');
     assertEq($want, sk_static('resolve', ['localhost', microtime(true) + 5.0]));
 });
 

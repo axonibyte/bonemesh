@@ -3,7 +3,19 @@
 // tests/run.php includes the files and reports. Keeps the port free of Composer
 // and PHPUnit — nothing to vendor for the reaper tenant.
 
-$GLOBALS['__bm_tests'] = ['pass' => 0, 'fail' => 0];
+$GLOBALS['__bm_tests'] = ['pass' => 0, 'fail' => 0, 'skip' => 0];
+
+// A test that cannot run here says why and is counted, never passed: the
+// summary line names how many were skipped, and each prints SKIP with its
+// reason (the PHP counterpart of pytest's skip with a reason).
+final class TestSkipped extends \Exception
+{
+}
+
+function skipTest(string $why): never
+{
+    throw new TestSkipped($why);
+}
 
 function test(string $name, callable $fn): void
 {
@@ -11,6 +23,9 @@ function test(string $name, callable $fn): void
         $fn();
         $GLOBALS['__bm_tests']['pass']++;
         fwrite(STDOUT, "PASS $name\n");
+    } catch (TestSkipped $e) {
+        $GLOBALS['__bm_tests']['skip']++;
+        fwrite(STDOUT, "SKIP $name: " . $e->getMessage() . "\n");
     } catch (\Throwable $e) {
         $GLOBALS['__bm_tests']['fail']++;
         fwrite(STDOUT, "FAIL $name: " . $e->getMessage() . "\n");
@@ -60,7 +75,7 @@ function assertThrows(callable $fn, string $msg = ''): void
 function test_summary(): int
 {
     $t = $GLOBALS['__bm_tests'];
-    $total = $t['pass'] + $t['fail'];
-    fwrite(STDOUT, "\ntests $total  pass {$t['pass']}  fail {$t['fail']}\n");
+    $total = $t['pass'] + $t['fail'] + $t['skip'];
+    fwrite(STDOUT, "\ntests $total  pass {$t['pass']}  fail {$t['fail']}  skip {$t['skip']}\n");
     return $t['fail'] > 0 ? 1 : 0;
 }
