@@ -13,12 +13,29 @@ exec = "container"
 # elixir:1.19-otp-28, pinned by manifest-list digest.
 image = "docker.io/library/elixir@sha256:d170fadffd75b36146ff40b6e8d5cc881c59d136ae5a2c34a1b394ec33b6cffa"
 cmd = "MIX_HOME=\"$REAPER_CACHE_MIX\" mix compile"
-cache = ["mix"]
+# win holds the Windows Erlang/OTP and Elixir, their build output and the Wine
+# prefix: they are too large for the guest's root disk.
+cache = ["mix", "win"]
 
 [run]
 # No pipe into tee: /bin/sh may be dash (no pipefail). Redirect to a file,
 # capture the real status, echo the log, then re-raise it.
-cmd = "MIX_HOME=\"$REAPER_CACHE_MIX\" mix test > \"$REAPER_OUT\"/mixtest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/mixtest.log; exit $s"
+#
+# Then the same suite under Wine 10 (Debian trixie's, 64-bit loader), with the
+# Windows build of the same Erlang/OTP 28.5.0.6 (erlang/otp's win64 zip) and the
+# precompiled Elixir 1.19.5 for OTP 28, both pinned by sha256, running mix.bat
+# test through Wine's cmd. The zip needs no installer; as on the PHP tenant,
+# everything the Windows runtime touches, a copy of the project included, lives
+# on the container's own filesystem (/root/win), because Windows programs under
+# Wine fail to list directories on the guest's ZFS mounts, and the build output
+# stays out of the tree. This container does not keep what [build] installed, so
+# Wine is installed here. Wine runs Winsock over Linux sockets: it proves OTP's
+# Windows socket paths and Windows' IPV6_V6ONLY-on default, but not a real
+# Windows kernel's quirks. Both suites always run; the step fails if either does.
+# The Windows suite runs with --trace under a 20-minute bound, so a run that does
+# not end fails with the last test it reached rather than hanging the tenant (it
+# once did: every test passed and erl.exe never exited, which was D45).
+cmd = "MIX_HOME=\"$REAPER_CACHE_MIX\" mix test > \"$REAPER_OUT\"/mixtest.log 2>&1; s=$?; cat \"$REAPER_OUT\"/mixtest.log; C=\"$REAPER_CACHE_WIN\"; OZ=\"$C/otp_win64_28.5.0.6.zip\"; OSUM=eb8a9a742f668753f8647afae8233a398baa0172a962b73d0ba0982ef590f0c2; EZ=\"$C/elixir-1.19.5-otp-28.zip\"; ESUM=ca481510feb6dabc875bba43e44b25c7abafa53bd7a103639851b7aeace8a022; R=/root/win; W=/usr/lib/wine/wine64; w=1; { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 unzip curl >/dev/null && $W --version && { echo \"$OSUM  $OZ\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$OZ\" https://github.com/erlang/otp/releases/download/OTP-28.5.0.6/otp_win64_28.5.0.6.zip; } && { echo \"$ESUM  $EZ\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$EZ\" https://github.com/elixir-lang/elixir/releases/download/v1.19.5/elixir-otp-28.zip; } && echo \"$OSUM  $OZ\" | sha256sum -c && echo \"$ESUM  $EZ\" | sha256sum -c && rm -rf \"$R\" && mkdir -p \"$R/otp\" \"$R/elixir\" \"$R/tree\" && unzip -q \"$OZ\" -d \"$R/otp\" && unzip -q \"$EZ\" -d \"$R/elixir\" && cp -R mix.exs lib test \"$R/tree/\" && export WINEPREFIX=\"$R/prefix\" WINEDEBUG=-all && { $W wineboot --init >/dev/null 2>&1; true; } && export WINEPATH=\"Z:$R/otp/bin\" MIX_HOME=\"Z:$R/mix-home\" && $W \"$R/otp/bin/erl.exe\" -noshell -eval 'io:format(\"~s ~p~n\", [erlang:system_info(otp_release), os:type()]), halt().' && cd \"$R/tree\" && timeout 1200 $W cmd /c \"Z:$R/elixir/bin/mix.bat\" test --trace; } > \"$REAPER_OUT\"/winetest.log 2>&1 && w=0; cat \"$REAPER_OUT\"/winetest.log; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [sync]
 exclude = ["/_build/", "/deps/", "/out/"]

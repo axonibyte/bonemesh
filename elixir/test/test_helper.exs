@@ -11,8 +11,12 @@
 #                   to observe. FreeBSD 15 shortens TIME_WAIT for local
 #                   connections to 2 x net.inet.tcp.msl_local (10 ms by default),
 #                   so there the port is free again before a test can probe it.
-#                   Only that case is excluded; on any other host the test runs
-#                   and asserts the TIME_WAIT itself before relying on it.
+#                   Windows does not refuse a plain bind (no SO_REUSEADDR) while a
+#                   connection sits in TIME_WAIT on the port (seen under Wine 10:
+#                   the test's own precondition probe bound), so there too the
+#                   hold cannot be observed. Only those two cases are excluded; on
+#                   any other host the test runs and asserts the TIME_WAIT itself
+#                   before relying on it.
 defmodule Bonemesh.TestHost do
   def can_listen?(ip, family) do
     case :gen_tcp.listen(0, [family, {:ip, ip}]) do
@@ -46,7 +50,9 @@ exclusions =
     not match?({:error, r} when r in [:eafnosupport, :eaddrnotavail, :eprotonosupport], any6) &&
       {:no_ipv6, "this host has IPv6 (:: -> #{inspect(any6)}), so the no-IPv6 fallback cannot happen for real"},
     Bonemesh.TestHost.short_local_time_wait?() &&
-      {:time_wait, "FreeBSD net.inet.tcp.msl_local is under 1 s, so loopback TIME_WAIT is gone before it can be observed"}
+      {:time_wait, "FreeBSD net.inet.tcp.msl_local is under 1 s, so loopback TIME_WAIT is gone before it can be observed"},
+    match?({:win32, _}, :os.type()) &&
+      {:time_wait, "Windows binds a port without SO_REUSEADDR while a connection holds it in TIME_WAIT, so the hold cannot be observed"}
   ]
   |> Enum.filter(& &1)
 

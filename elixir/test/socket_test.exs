@@ -95,6 +95,23 @@ defmodule Bonemesh.SocketTest do
     assert {:ok, [reuseaddr: true]} = :inet.getopts(listener(node), [:reuseaddr])
   end
 
+  # IPV6_V6ONLY on a socket. OTP on Windows reports the named option wrongly
+  # (true after a raw clear that works), so there it is read back raw. Winsock
+  # answers with however many bytes it likes (one, under Wine, for a DWORD
+  # option), so any nonzero byte means on.
+  defp v6only(sock) do
+    case :os.type() do
+      {:win32, _} ->
+        {:ok, [{:raw, 41, 27, bytes}]} = :inet.getopts(sock, [{:raw, 41, 27, 4}])
+        true = byte_size(bytes) > 0
+        :binary.decode_unsigned(bytes) != 0
+
+      _ ->
+        {:ok, [ipv6_v6only: v]} = :inet.getopts(sock, [:ipv6_v6only])
+        v
+    end
+  end
+
   @tag :ipv6
   test "by default a node listens on :: with IPV6_V6ONLY off, and an IPv4 peer is accepted", ctx do
     alpha = start_node(ctx, "alpha")
@@ -102,7 +119,7 @@ defmodule Bonemesh.SocketTest do
     port = Node.port(beta)
 
     assert {@any6, ^port} = sockname!(listener(beta))
-    assert {:ok, [ipv6_v6only: false]} = :inet.getopts(listener(beta), [:ipv6_v6only])
+    assert v6only(listener(beta)) == false
 
     # A raw IPv4 connection is accepted, as a v4-mapped peer.
     {:ok, c} = :gen_tcp.connect(@lo4, port, @raw, 2000)
@@ -173,7 +190,11 @@ defmodule Bonemesh.SocketTest do
     # the port is held -- a bind of the same address without SO_REUSEADDR is
     # refused. With the listener closed, only the TIME_WAIT can be holding it.
     assert :erlang.port_info(old) == :undefined, "the stopped node's listener is still open"
-    probe = :gen_tcp.listen(port, [if(tuple_size(host) == 8, do: :inet6, else: :inet), {:ip, host}, {:reuseaddr, false}])
+    # The probe is dual-stack like the listener, so on Windows, where an IPv6
+    # socket defaults to v6-only, it still contends with the IPv4 connection's
+    # TIME_WAIT.
+    family = if tuple_size(host) == 8, do: [:inet6, Node.v6only_off()], else: [:inet]
+    probe = :gen_tcp.listen(port, family ++ [{:ip, host}, {:reuseaddr, false}])
     assert {:error, :eaddrinuse} = probe, "no TIME_WAIT held port #{port}, so this run proves nothing: #{inspect(probe)}"
 
     second = start_node(ctx, "alpha", port: port)
@@ -304,7 +325,17 @@ defmodule Bonemesh.SocketTest do
     v6 = Node.listen_opts(@any6)
     v4 = Node.listen_opts(@any4)
     for opts <- [v6, v4], do: assert({:reuseaddr, true} in opts and {:backlog, 65_535} in opts)
-    assert :inet6 in v6 and {:ipv6_v6only, false} in v6 and {:ip, @any6} in v6
+    assert :inet6 in v6 and {:ip, @any6} in v6
+
+    # Written out here rather than read from Node: OTP on Windows refuses the
+    # named option, so there it is the raw Winsock setsockopt.
+    off =
+      case :os.type() do
+        {:win32, _} -> {:raw, 41, 27, <<0::32-native>>}
+        _ -> {:ipv6_v6only, false}
+      end
+
+    assert off in v6
     assert :inet in v4 and {:ip, @any4} in v4
   end
 
@@ -438,47 +469,50 @@ defmodule Bonemesh.SocketTest do
     for o <- [o6, o4], do: assert({:nodelay, true} in o and {:keepalive, false} in o)
   end
 
-  # --- The default resolver: one getaddrinfo(AF_UNSPEC), its order kept ---
+  # --- The default resolver: both families, one bound ---
 
-  defp info(ip, socktype) do
-    family = if tuple_size(ip) == 8, do: :inet6, else: :inet
-    %{family: family, socktype: socktype, protocol: :tcp, addr: %{family: family, port: 0, addr: ip}}
-  end
-
-  test "the resolver keeps getaddrinfo's order across families, one entry per stream address" do
-    # Shaped as FreeBSD and glibc answer without hints (each address once per
-    # socket type), IPv4 ranked first, then one address with the socket type left
-    # unspecified, as Windows answers.
-    infos =
-      for(ip <- [@a4a, @a6], type <- [:dgram, :stream, :seqpacket], do: info(ip, type)) ++
-        [info(@a4b, 0)]
-
+  test "the resolver asks for each family and answers the union" do
     me = self()
 
-    getaddrinfo = fn name ->
-      Kernel.send(me, {:getaddrinfo, name})
-      {:ok, infos}
+    getaddrs = fn name, family ->
+      Kernel.send(me, {:getaddrs, name, family})
+      {:ok, if(family == :inet6, do: [@a6], else: [@a4a, @a4b])}
     end
 
-    assert Node.resolve_host(~c"peer.example", 5000, getaddrinfo) == {:ok, [@a4a, @a6, @a4b]}
-    assert_received {:getaddrinfo, ~c"peer.example"}
-    refute_received {:getaddrinfo, _}
+    assert {:ok, addrs} = Node.resolve_host(~c"peer.example", 5000, getaddrs)
+    assert Enum.sort(addrs) == Enum.sort([@a6, @a4a, @a4b])
+    assert_received {:getaddrs, ~c"peer.example", :inet6}
+    assert_received {:getaddrs, ~c"peer.example", :inet}
+    refute_received {:getaddrs, _, _}
   end
 
-  test "the resolver passes getaddrinfo's error on, and gives up at its timeout" do
-    assert Node.resolve_host(~c"x", 5000, fn _ -> {:error, :enoname} end) == {:error, :enoname}
+  test "a family with no addresses is not a failure; both failing is" do
+    only = fn fam, ips -> fn _, f -> if f == fam, do: {:ok, ips}, else: {:error, :nxdomain} end end
+    assert Node.resolve_host(~c"x", 5000, only.(:inet, [@a4a])) == {:ok, [@a4a]}
+    assert Node.resolve_host(~c"x", 5000, only.(:inet6, [@a6])) == {:ok, [@a6]}
 
-    slow = fn _ -> Process.sleep(2000) && {:ok, [info(@a4a, :stream)]} end
+    assert Node.resolve_host(~c"x", 5000, fn _, _ -> {:error, :nxdomain} end) == {:error, :nxdomain}
+    # A real failure is named over the absent family's :nxdomain, whichever family had it.
+    for {f6, f4} <- [{:nxdomain, :etimedout}, {:etimedout, :nxdomain}] do
+      getaddrs = fn _, fam -> {:error, if(fam == :inet6, do: f6, else: f4)} end
+      assert Node.resolve_host(~c"x", 5000, getaddrs) == {:error, :etimedout}
+    end
+  end
+
+  test "the resolver gives up at its timeout, across both lookups" do
+    slow = fn _, _ -> Process.sleep(70) && {:ok, [@a4a]} end
     started = now()
     assert Node.resolve_host(~c"x", 100, slow) == {:error, :timeout}
     elapsed = now() - started
     assert elapsed >= 100 and elapsed < 400, "the lookup took #{elapsed} ms against a 100 ms timeout"
   end
 
-  test "the real resolver answers both families of localhost from one lookup" do
-    # Oracle for content: :inet.getaddrs, one family per call, independently.
-    # Order is the seam test's to prove; this proves the default resolver really
-    # is AF_UNSPEC (one lookup, both families), not one family.
+  test "the real resolver answers both families of localhost" do
+    # Oracle for content: :inet.getaddrs, one family per call. That is also what
+    # the resolver calls, so the content check is not independent of it; what is
+    # independent is the precondition (this host resolves both loopbacks) and
+    # the claim that BOTH come back. That claim failed in a Linux container and
+    # under Wine while the resolver was one :net.getaddrinfo call (D42).
     {:ok, v4} = :inet.getaddrs(~c"localhost", :inet)
     {:ok, v6} = :inet.getaddrs(~c"localhost", :inet6)
     assert @lo4 in v4 and @lo6 in v6, "localhost lacks 127.0.0.1 or ::1 here, so this test would prove nothing"

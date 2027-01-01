@@ -66,7 +66,7 @@ defmodule Bonemesh.Node do
   """
   def send_mid(node, to, payload), do: GenServer.call(node, {:send_mid, to, payload})
 
-  @doc "Sends with an explicit initial TTL (used by tests to force a relay NAK)."
+  # Sends with an explicit initial TTL (used by tests to force a relay NAK).
   # Not API: a test seam for forcing a relay to exhaust the hop limit and emit a NAK.
   # @doc false is Elixir's marker for a function that is reachable but not part of the
   # public surface -- the Java port has the same method package-private, which is the
@@ -859,7 +859,9 @@ defmodule Bonemesh.Node do
       :close ->
         # Displaced by a reconnect, or lost a dial tiebreak: shut down now,
         # without withdrawing routes (the node has already handed the peer to the
-        # new link) and with nothing worth delivering.
+        # new link) and with nothing worth delivering, so the queue is discarded
+        # rather than left to the runtime behind a peer that may never read (D45).
+        :inet.setopts(socket, linger: {true, 0})
         Process.exit(ls.writer, :kill)
         :gen_tcp.close(socket)
 
@@ -1046,9 +1048,18 @@ defmodule Bonemesh.Node do
   # let go of) and hands the socket to its writer, which must outlive it: the
   # socket closes when its owner exits. A deadline kills the writer, and with it
   # the socket, if the peer never reads.
+  #
+  # The socket is made to linger for 0 s first (D45). A port whose owner exits
+  # with bytes still in its output queue is not closed: the runtime keeps it,
+  # still trying to send, until the queue drains or the peer goes, so a peer
+  # that stayed connected and never read held the socket and the bytes for as
+  # long as it liked, and the runtime could not halt (halt flushes ports) while
+  # one was left. With linger 0 the close discards the queue and resets the
+  # connection, which is what giving up on the peer means.
   defp close_after_flush(ls) do
     :inet.setopts(ls.socket, active: false)
     w = ls.writer
+    socket = ls.socket
 
     case :gen_tcp.controlling_process(ls.socket, w) do
       :ok ->
@@ -1060,7 +1071,9 @@ defmodule Bonemesh.Node do
           receive do
             {:DOWN, ^ref, :process, _, _} -> :ok
           after
-            @flush_deadline_ms -> Process.exit(w, :kill)
+            @flush_deadline_ms ->
+              :inet.setopts(socket, linger: {true, 0})
+              Process.exit(w, :kill)
           end
         end)
 
@@ -1234,9 +1247,22 @@ defmodule Bonemesh.Node do
   # defaults it on, and a v6-only socket would refuse IPv4 peers.
   @doc false
   def listen_opts(ip) when tuple_size(ip) == 8,
-    do: [:inet6, {:ip, ip}, {:ipv6_v6only, false} | common_listen_opts()]
+    do: [:inet6, {:ip, ip}, v6only_off() | common_listen_opts()]
 
   def listen_opts(ip) when tuple_size(ip) == 4, do: [:inet, {:ip, ip} | common_listen_opts()]
+
+  # OTP on Windows refuses {:ipv6_v6only, false} with :einval (both inet
+  # backends, OTP 28.5, found under Wine), so a default node could not start
+  # there at all; and Windows defaults the option on, which would refuse IPv4
+  # peers. There the same setsockopt is made raw, before bind like the named
+  # option: IPPROTO_IPV6 (41), IPV6_V6ONLY (27 in Winsock), a DWORD 0 (D43).
+  @doc false
+  def v6only_off do
+    case :os.type() do
+      {:win32, _} -> {:raw, 41, 27, <<0::32-native>>}
+      _ -> {:ipv6_v6only, false}
+    end
+  end
 
   defp common_listen_opts, do: tcp_opts() ++ [{:reuseaddr, true}, {:backlog, 65_535}]
 
@@ -1302,8 +1328,7 @@ defmodule Bonemesh.Node do
   # see dial_address/1).
   #
   # Order: the §3.1 dial order (dial_order/1), from the set alone. The lookup
-  # is :net.getaddrinfo/1, getaddrinfo(3) with AF_UNSPEC (OTP's own prim_net,
-  # not a NIF of ours), so both families come from one bounded call; the order
+  # is resolve_host/2: both families, inside one bound (see there); the order
   # it gives does not matter.
   #
   # `resolve` and `connect` are test seams: resolve is (name, timeout_ms) ->
@@ -1340,38 +1365,50 @@ defmodule Bonemesh.Node do
   end
 
   @doc false
-  # Resolves `name` with getaddrinfo(AF_UNSPEC) and returns its stream addresses
-  # in the order the resolver gave them, or {:error, :timeout} once `timeout` ms
-  # have passed. getaddrinfo cannot be interrupted, so it runs in a task that is
-  # abandoned, and killed when it returns, if it overruns. `getaddrinfo` is a
-  # test seam with the shape of :net.getaddrinfo/1.
-  def resolve_host(name, timeout, getaddrinfo \\ &:net.getaddrinfo/1) do
+  # Resolves `name` to its addresses of both families, or {:error, :timeout}
+  # once `timeout` ms have passed. The two lookups run one after the other in a
+  # task that is abandoned, and killed when it returns, if it overruns, because
+  # neither can be interrupted. The answer is a set: dial_order/1 orders it.
+  #
+  # Not :net.getaddrinfo/1, one AF_UNSPEC call: that takes no hints, and in a
+  # Linux container with IPv6 only on loopback it answered "localhost" with
+  # 127.0.0.1 alone (as glibc's AI_ADDRCONFIG default does), under Wine too,
+  # while :inet.getaddrs/2 gave ::1 as well and every other port (hints given,
+  # flags 0) keeps both (D42). :inet.getaddrs/2 asks for one family at a time through
+  # the system resolver and applies no such filter.
+  #
+  # `getaddrs` is a test seam with the shape of :inet.getaddrs/2.
+  def resolve_host(name, timeout, getaddrs \\ &:inet.getaddrs/2) do
     task =
       Task.async(fn ->
         try do
-          getaddrinfo.(name)
+          families(name, getaddrs)
         catch
           kind, reason -> {:error, {kind, reason}}
         end
       end)
 
     case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {:ok, infos}} -> {:ok, stream_addresses(infos)}
-      {:ok, {:error, reason}} -> {:error, reason}
+      {:ok, result} -> result
       nil -> {:error, :timeout}
     end
   end
 
-  # getaddrinfo is called without hints, so it may list each address once per
-  # socket type (glibc, FreeBSD) or once with the type unspecified (Windows).
-  # Keeping the stream and unspecified entries is what a SOCK_STREAM hint would
-  # have returned, in the same order.
-  @non_stream [:dgram, :seqpacket, :raw, :rdm]
-  defp stream_addresses(infos) do
-    for %{family: family, addr: %{addr: ip}} = info <- infos,
-        family in [:inet, :inet6],
-        Map.get(info, :socktype) not in @non_stream,
-        do: ip
+  # A name with addresses in only one family answers the other with an error
+  # (:nxdomain, typically); that is not a failure of the lookup. Only when both
+  # fail does an error come back: the first that is not :nxdomain, else
+  # :nxdomain.
+  defp families(name, getaddrs) do
+    answers = for family <- [:inet6, :inet], do: getaddrs.(name, family)
+
+    case for({:ok, ips} <- answers, ip <- ips, do: ip) do
+      [] ->
+        errors = for {:error, reason} <- answers, do: reason
+        {:error, Enum.find(errors, :nxdomain, &(&1 != :nxdomain))}
+
+      ips ->
+        {:ok, ips}
+    end
   end
 
   defp dial_each(addrs, port, deadline, connect, last_error \\ :timeout)

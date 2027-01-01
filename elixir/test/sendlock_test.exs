@@ -106,6 +106,21 @@ defmodule Bonemesh.SendLockTest do
     {sock, Transport.session(Handshake.session(hs))}
   end
 
+  # The node's end of the connection whose other end is `sock`, found by the
+  # peer's port: a dual-stack listener names an IPv4 peer by its IPv4-mapped
+  # address, so the addresses need not match as written.
+  defp link_socket(sock) do
+    {:ok, {_, peer_port}} = :inet.sockname(sock)
+
+    [link] =
+      for p <- Port.list(),
+          Port.info(p, :name) == {:name, ~c"tcp_inet"},
+          match?({:ok, {_, ^peer_port}}, :inet.peername(p)),
+          do: p
+
+    link
+  end
+
   defp writer_of(node, label) do
     %{pid: link} = :sys.get_state(node).links[label]
     Kernel.send(link, {:writer_pid, self()})
@@ -246,10 +261,14 @@ defmodule Bonemesh.SendLockTest do
   end
 
   # The flush is bounded: a peer that never reads cannot keep a closed link's
-  # socket open (and its writer alive) past the deadline.
+  # socket open (and its writer alive) past the deadline. Both are asserted: the
+  # writer's exit alone once passed while the socket lived on in the runtime,
+  # its unsent bytes queued, for as long as the peer stayed connected (D45).
   test "a close gives up on a peer that never reads", ctx do
     node = start_node_unmarked(ctx, "self")
-    {_sock, _session} = handshake(ctx, node, "peer")
+    {sock, _session} = handshake(ctx, node, "peer")
+    link_sock = link_socket(sock)
+
     w = writer_of(node, "peer")
     ref = Process.monitor(w)
     pad = String.duplicate("y", 20_000)
@@ -265,5 +284,32 @@ defmodule Bonemesh.SendLockTest do
     after
       8000 -> flunk("writer still alive 8 s after close; the flush deadline did not fire")
     end
+
+    # The peer is still connected and still not reading: only the node can end
+    # this socket, and it must have.
+    gone = Enum.any?(1..50, fn _ -> Port.info(link_sock) == nil or (Process.sleep(20) && false) end)
+    assert gone, "the link's socket outlived its writer by 1 s, #{inspect(:erlang.port_info(link_sock, :queue_size))} still queued"
+  end
+
+  # A link told to close at once (displaced by a reconnect, or losing a dial
+  # tiebreak) has nothing worth delivering, so its socket must go at once too,
+  # not linger in the runtime behind a peer that never reads (D45).
+  test "a link closed at once does not keep its socket behind a peer that never reads", ctx do
+    node = start_node_unmarked(ctx, "self")
+    {sock, _session} = handshake(ctx, node, "peer")
+    link_sock = link_socket(sock)
+
+    %{pid: link} = :sys.get_state(node).links["peer"]
+    pad = String.duplicate("y", 20_000)
+    for i <- 1..300, do: Node.send(node, "peer", %{"i" => i, "pad" => pad})
+    Process.sleep(200)
+    # The precondition: bytes are stuck behind the peer.
+    assert {:queue_size, q} = :erlang.port_info(link_sock, :queue_size)
+    assert q > 0, "nothing was queued behind the peer, so this run proves nothing"
+
+    Kernel.send(link, :close)
+    gone = Enum.any?(1..50, fn _ -> Port.info(link_sock) == nil or (Process.sleep(20) && false) end)
+    assert gone, "the closed link's socket was still open 1 s later, #{inspect(:erlang.port_info(link_sock, :queue_size))} still queued"
+    :gen_tcp.close(sock)
   end
 end
