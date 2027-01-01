@@ -165,7 +165,7 @@ public final class TransportFaultTest {
   void anOutOfOrderFrameTearsTheSessionDownNamingProtocolError() throws Exception {
     Node node = bareNode();
     try(ServerSocket ss = new ServerSocket(0)) {
-      Socket nodeSide = new Socket();
+      Socket nodeSide = java.nio.channels.SocketChannel.open().socket();
       nodeSide.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
       Socket peerSide = ss.accept();
 
@@ -202,7 +202,7 @@ public final class TransportFaultTest {
   void anUnrecognizedInnerTypeDoesNotCloseTheSession() throws Exception {
     Node node = bareNode();
     try(ServerSocket ss = new ServerSocket(0)) {
-      Socket nodeSide = new Socket();
+      Socket nodeSide = java.nio.channels.SocketChannel.open().socket();
       nodeSide.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
       Socket peerSide = ss.accept();
 
@@ -253,7 +253,7 @@ public final class TransportFaultTest {
   @Test
   void aHandshakeLineWithNoNewlineIsCutOffAtTheCap() throws Exception {
     Node node = bareNode();
-    try(Socket s = new Socket("127.0.0.1", node.port())) {
+    try(Socket s = java.nio.channels.SocketChannel.open(new InetSocketAddress("127.0.0.1", node.port())).socket()) {
       s.setSoTimeout(TIMEOUT_MILLIS);
       OutputStream out = s.getOutputStream();
       byte[] chunk = new byte[4096];

@@ -364,8 +364,10 @@ public final class Node {
     throw last;
   }
 
+  // The socket comes from a SocketChannel, as an accepted one does, so the link
+  // can make it non-blocking (LinkIO, D40); it connects in blocking mode first.
   private static Socket connectOnce(InetSocketAddress addr, int timeoutMillis) throws IOException {
-    Socket socket = new Socket();
+    Socket socket = java.nio.channels.SocketChannel.open().socket();
     try {
       socket.connect(addr, timeoutMillis);
       return socket;
@@ -450,8 +452,15 @@ public final class Node {
     }
     long now = System.currentTimeMillis() / 1000L;
     Handshake hs = Handshake.initiator(mesh, rootPublicKey, now, certificate, identity, rng);
-    OutputStream out = socket.getOutputStream();
-    InputStream in = socket.getInputStream();
+    LinkIO io;
+    try {
+      io = LinkIO.of(socket);
+    } catch(IOException e) {
+      LinkIO.release(socket);
+      throw e;
+    }
+    OutputStream out = io.output();
+    InputStream in = io.input();
 
     writeRaw(out, hs.writeMessage1());
     byte[] m2 = readRawLine(in, FrameCodec.HANDSHAKE_CAP);
@@ -799,8 +808,9 @@ public final class Node {
     try {
       long now = System.currentTimeMillis() / 1000L;
       Handshake hs = Handshake.responder(mesh, rootPublicKey, now, certificate, identity, rng);
-      InputStream in = socket.getInputStream();
-      OutputStream out = socket.getOutputStream();
+      LinkIO io = LinkIO.of(socket);
+      InputStream in = io.input();
+      OutputStream out = io.output();
 
       byte[] m1 = readRawLine(in, FrameCodec.HANDSHAKE_CAP);
       writeRaw(out, hs.readMessage1WriteMessage2(m1));
@@ -815,7 +825,7 @@ public final class Node {
         link.readLoop();
       }
     } catch(Exception e) {
-      closeQuietly(socket);
+      LinkIO.release(socket);
     }
   }
 
@@ -1118,8 +1128,8 @@ public final class Node {
       this.peer = peer;
       this.socket = socket;
       this.session = session;
-      this.in = socket.getInputStream();
-      this.outbox = new Outbox(socket, socket.getOutputStream(), "bonemesh-writer-" + peer);
+      this.in = LinkIO.of(socket).input();
+      this.outbox = new Outbox(socket, "bonemesh-writer-" + peer);
       this.initiator = initiator;
       this.th = th;
       long now = System.currentTimeMillis();

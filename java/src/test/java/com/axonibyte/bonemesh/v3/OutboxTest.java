@@ -58,7 +58,7 @@ public final class OutboxTest {
   private Socket[] pair() throws Exception {
     try(ServerSocket server = new ServerSocket()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
-      Socket client = new Socket("127.0.0.1", server.getLocalPort());
+      Socket client = java.nio.channels.SocketChannel.open(new InetSocketAddress("127.0.0.1", server.getLocalPort())).socket();
       Socket accepted = server.accept();
       sockets.add(client);
       sockets.add(accepted);
@@ -196,7 +196,7 @@ public final class OutboxTest {
    */
   @Test void closeGivesUpOnAPeerThatNeverReads() throws Exception {
     Socket[] s = pair();
-    Outbox out = new Outbox(s[0], s[0].getOutputStream(), "test-writer");
+    Outbox out = new Outbox(s[0], "test-writer");
     byte[] frame = ("z".repeat(60_000) + "\n").getBytes(StandardCharsets.UTF_8);
     for(int i = 0; i < 200; i++) out.push(frame);
     long start = System.currentTimeMillis();
@@ -208,6 +208,29 @@ public final class OutboxTest {
     }
     long took = System.currentTimeMillis() - start;
     assertTrue(took >= Outbox.FLUSH_DEADLINE_MILLIS - 500, "gave up after " + took + " ms, before the deadline");
+  }
+
+  /**
+   * A destroyed link's writer stops at once, even when it is stuck mid-frame on a
+   * peer that never reads (D40). On Unix the socket close destroy() also does
+   * would wake it anyway, so this cannot tell the designs apart there; on
+   * Windows (the tenant's Wine run) a close from another thread does not wake a
+   * blocked write, and only the writer's own check between slices stops it.
+   */
+  @Test void destroyStopsAWriterStuckOnAPeerThatNeverReads() throws Exception {
+    Socket[] s = pair();
+    Outbox out = new Outbox(s[0], "test-writer");
+    byte[] frame = ("z".repeat(60_000) + "\n").getBytes(StandardCharsets.UTF_8);
+    for(int i = 0; i < 200; i++) out.push(frame);
+    Thread.sleep(200); // the writer is now blocked on the full socket
+    assertTrue(out.queued() > 0, "nothing was still queued; the test proves nothing");
+    long start = System.currentTimeMillis();
+    out.destroy();
+    while(!out.finished()) {
+      if(System.currentTimeMillis() - start > 2000)
+        fail("writer still alive " + (System.currentTimeMillis() - start) + " ms after destroy");
+      Thread.sleep(20);
+    }
   }
 
   /**

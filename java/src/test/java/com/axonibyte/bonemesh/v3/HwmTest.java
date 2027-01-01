@@ -238,7 +238,7 @@ public final class HwmTest {
   private Socket[] pair() throws Exception {
     try(ServerSocket server = new ServerSocket()) {
       server.bind(new InetSocketAddress("127.0.0.1", 0));
-      Socket client = new Socket("127.0.0.1", server.getLocalPort());
+      Socket client = java.nio.channels.SocketChannel.open(new InetSocketAddress("127.0.0.1", server.getLocalPort())).socket();
       Socket accepted = server.accept();
       sockets.add(client);
       sockets.add(accepted);

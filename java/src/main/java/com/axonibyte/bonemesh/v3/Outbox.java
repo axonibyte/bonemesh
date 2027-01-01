@@ -8,8 +8,8 @@
 package com.axonibyte.bonemesh.v3;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 
 /**
@@ -37,20 +37,21 @@ final class Outbox {
   static final long FLUSH_DEADLINE_MILLIS = 5000;
 
   private final Socket socket;
-  private final OutputStream out;
+  private final LinkIO io;
   private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
   private boolean closing; // no further pushes; close once drained
   private boolean dead;    // the writer has stopped; nothing more will be written
   private boolean finished;
+  private long flushDeadline; // when closing began, plus FLUSH_DEADLINE_MILLIS
   private long queuedBytes; // pushed and not yet written, the frame being written included
   // Test hook: the writer does nothing at all -- writes nothing, and does not
   // react to a close -- so every push stays counted and the socket stays open.
   // A stuck peer, without filling a kernel buffer to make one.
   private boolean held;
 
-  Outbox(Socket socket, OutputStream out, String name) {
+  Outbox(Socket socket, String name) throws IOException {
     this.socket = socket;
-    this.out = out;
+    this.io = LinkIO.of(socket);
     Thread t = new Thread(this::run, name);
     t.setDaemon(true);
     t.start();
@@ -79,6 +80,7 @@ final class Outbox {
     synchronized(this) {
       if(closing) return;
       closing = true;
+      flushDeadline = System.currentTimeMillis() + FLUSH_DEADLINE_MILLIS;
       notifyAll();
     }
     Thread t = new Thread(() -> {
@@ -94,7 +96,8 @@ final class Outbox {
         }
         if(finished) return;
       }
-      closeSocket(); // unblocks a writer stuck in write()
+      closeSocket(); // on Unix this also wakes a writer stuck mid-frame; the writer
+                     // checks the deadline itself, which is what works on Windows
     }, "bonemesh-flush-deadline");
     t.setDaemon(true);
     t.start();
@@ -156,6 +159,12 @@ final class Outbox {
     return finished;
   }
 
+  // Whether a write blocked on a full socket should stop: the link was destroyed,
+  // or it is closing and the flush deadline has passed. Asked between slices.
+  private synchronized boolean giveUp() {
+    return dead || (closing && System.currentTimeMillis() >= flushDeadline);
+  }
+
   private void run() {
     for(;;) {
       byte[] next;
@@ -172,8 +181,7 @@ final class Outbox {
       boolean ok = false;
       if(next != null) {
         try {
-          out.write(next);
-          out.flush();
+          io.write(ByteBuffer.wrap(next), this::giveUp);
           ok = true;
         } catch(IOException e) {
           ok = false;
@@ -197,10 +205,6 @@ final class Outbox {
   }
 
   private void closeSocket() {
-    try {
-      socket.close();
-    } catch(IOException ignored) {
-      // already closed
-    }
+    LinkIO.release(socket);
   }
 }

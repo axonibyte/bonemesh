@@ -93,10 +93,10 @@ public final class NodeLifecycleTest {
     Node node = bareNode();
     try(ServerSocket ss = new ServerSocket(0)) {
       // Two connected loopback socket pairs stand in for two competing links.
-      Socket c1 = new Socket();
+      Socket c1 = java.nio.channels.SocketChannel.open().socket();
       c1.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
       Socket s1 = ss.accept();
-      Socket c2 = new Socket();
+      Socket c2 = java.nio.channels.SocketChannel.open().socket();
       c2.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
       Socket s2 = ss.accept();
 
@@ -130,7 +130,7 @@ public final class NodeLifecycleTest {
   void registerRecordsInitiatorFlag() throws Exception {
     Node node = bareNode();
     try(ServerSocket ss = new ServerSocket(0)) {
-      Socket c = new Socket();
+      Socket c = java.nio.channels.SocketChannel.open().socket();
       c.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
       Socket s = ss.accept();
       Object dialed = peerLink(node, "peer", c, true);
@@ -138,7 +138,7 @@ public final class NodeLifecycleTest {
       f.setAccessible(true);
       assertTrue((boolean) f.get(dialed), "dialer link must record initiator=true");
 
-      Socket c2 = new Socket();
+      Socket c2 = java.nio.channels.SocketChannel.open().socket();
       c2.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
       Socket s2 = ss.accept();
       Object accepted = peerLink(node, "peer2", c2, false);
@@ -177,7 +177,7 @@ public final class NodeLifecycleTest {
   }
 
   private static Socket[] loopbackPair(ServerSocket ss) throws Exception {
-    Socket c = new Socket();
+    Socket c = java.nio.channels.SocketChannel.open().socket();
     c.connect(new InetSocketAddress("127.0.0.1", ss.getLocalPort()));
     Socket s = ss.accept();
     return new Socket[] {c, s};
