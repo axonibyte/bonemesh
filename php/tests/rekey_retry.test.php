@@ -31,21 +31,18 @@ function m4_nowms(): int
 function m4_invoke(object $node, ReflectionClass $ref, string $method, array $args)
 {
     $m = $ref->getMethod($method);
-    $m->setAccessible(true);
     return $m->invoke($node, ...$args);
 }
 
 function m4_prop(object $node, ReflectionClass $ref, string $name)
 {
     $p = $ref->getProperty($name);
-    $p->setAccessible(true);
     return $p->getValue($node);
 }
 
 function m4_set_prop(object $node, ReflectionClass $ref, string $name, $value): void
 {
     $p = $ref->getProperty($name);
-    $p->setAccessible(true);
     $p->setValue($node, $value);
 }
 

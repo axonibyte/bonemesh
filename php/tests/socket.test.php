@@ -509,6 +509,21 @@ test('socket: a name lookup that never answers ends the dial at 5 s', function (
     assertTrue($took >= 4.5 && $took <= 5.5, sprintf('the dial ended after %.2f s, not 5 s (+-10%%)', $took));
 });
 
+test('socket: a lookup leaves no files behind, answered or killed', function () {
+    $mine = fn () => glob(sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'bmres*') ?: [];
+    $before = $mine();
+    $tried = [];
+    // Made outside the arrow functions, which would capture $tried by value.
+    $refuse = sk_refuser($tried);
+    $answer = [PHP_BINARY, '-r', 'echo "127.0.0.1\n";'];
+    assertThrows(fn () => sk_static('dial', ['ok.invalid', 7001, $refuse, $answer]));
+    assertEq(['127.0.0.1'], array_column($tried, 0), 'the answered lookup was not dialed');
+    $t0 = microtime(true);
+    assertThrows(fn () => sk_static('dial', ['hang.invalid', 7001, $refuse, [PHP_BINARY, '-r', 'sleep(60);']]));
+    assertTrue(microtime(true) - $t0 < 5.5, 'the hung lookup was not killed at the deadline');
+    assertEq([], array_values(array_diff($mine(), $before)), 'a lookup left its output files behind');
+});
+
 test('socket: a slow lookup leaves the connects only what remains of the 5 s', function () {
     $tried = [];
     $slow = [PHP_BINARY, '-r', 'sleep(1); echo "127.0.0.1\n::1\n10.0.0.1\n";'];

@@ -45,12 +45,10 @@ function kl_write(string $path, bool $initiator, array $sess): void
     $node = new Node(['label' => 'x', 'mesh' => 'm', 'rootPublic' => '', 'cert' => [], 'idPrivate' => '']);
     $ref = new ReflectionObject($node);
     $tunProp = $ref->getProperty('tun');
-    $tunProp->setAccessible(true);
     $tun = $tunProp->getValue($node);
     $tun['keylogPath'] = $path;
     $tunProp->setValue($node, $tun);
     $m = $ref->getMethod('writeKeylog');
-    $m->setAccessible(true);
     $m->invoke($node, 0, $initiator, $sess);
 }
 
@@ -100,7 +98,6 @@ test('keylog is silent when BONEMESH_KEYLOG is unset', function () {
     $ref = new ReflectionObject($node);
     // Default tun has keylogPath '' (env unset in tests) — writeKeylog must not throw or write.
     $m = $ref->getMethod('writeKeylog');
-    $m->setAccessible(true);
     $m->invoke($node, 0, true, $is); // no path configured -> no-op, no error
     assertTrue(true);
 });
@@ -108,9 +105,12 @@ test('keylog is silent when BONEMESH_KEYLOG is unset', function () {
 // The key log holds session keys, so a node that creates it makes it its owner's
 // alone: mode 0600 (security.md §8). The umask is cleared first, so a permissive
 // creation mode cannot be hidden by a restrictive umask on the machine running
-// the suite, and the test checks the node put the umask back. Not registered on
-// Windows, where a file has no POSIX mode, rather than counted as a pass there.
-if (PHP_OS_FAMILY !== 'Windows') test('keylog is created owner-only', function () {
+// the suite, and the test checks the node put the umask back. Skipped, by name,
+// on Windows, where a file has no POSIX mode, rather than counted as a pass there.
+test('keylog is created owner-only', function () {
+    if (PHP_OS_FAMILY === 'Windows') {
+        skipTest('Windows has no POSIX file mode to check');
+    }
     [$is, ] = kl_handshake();
     $dir = sys_get_temp_dir() . '/bonemesh-klmode-' . getmypid();
     @mkdir($dir);

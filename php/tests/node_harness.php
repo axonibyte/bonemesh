@@ -20,21 +20,18 @@ function feat_node(string $label): array
 function feat_set_tun(object $node, ReflectionClass $ref, array $overrides): void
 {
     $p = $ref->getProperty('tun');
-    $p->setAccessible(true);
     $p->setValue($node, array_merge($p->getValue($node), $overrides));
 }
 
 function feat_prop(object $node, ReflectionClass $ref, string $name)
 {
     $p = $ref->getProperty($name);
-    $p->setAccessible(true);
     return $p->getValue($node);
 }
 
 function feat_invoke(object $node, ReflectionClass $ref, string $method, array $args)
 {
     $m = $ref->getMethod($method);
-    $m->setAccessible(true);
     return $m->invoke($node, ...$args);
 }
 
@@ -43,7 +40,6 @@ function feat_invoke(object $node, ReflectionClass $ref, string $method, array $
 function feat_register(object $node, ReflectionClass $ref, int $id, $sock, string $peer, bool $initiator): void
 {
     $conns = $ref->getProperty('conns');
-    $conns->setAccessible(true);
     $c = $conns->getValue($node);
     $c[$id] = ['sock' => $sock, 'buf' => '', 'phase' => 'established', 'transport' => null, 'peer' => $peer];
     $conns->setValue($node, $c);
@@ -56,7 +52,6 @@ function feat_inject_keyed(object $node, ReflectionClass $ref, int $id, $sock, s
 {
     $now = (int) (microtime(true) * 1000);
     $conns = $ref->getProperty('conns');
-    $conns->setAccessible(true);
     $c = $conns->getValue($node);
     $c[$id] = [
         'sock' => $sock, 'buf' => '', 'phase' => 'established',
@@ -66,7 +61,6 @@ function feat_inject_keyed(object $node, ReflectionClass $ref, int $id, $sock, s
     ];
     $conns->setValue($node, $c);
     $links = $ref->getProperty('links');
-    $links->setAccessible(true);
     $l = $links->getValue($node);
     $l[strtolower($peer)] = $id;
     $links->setValue($node, $l);

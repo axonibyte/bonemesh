@@ -49,7 +49,6 @@ test('F3: a probe-timed-out link is swept away; a fresh one is kept', function (
     assertNotNull($links['peer'] ?? null, 'a fresh link was wrongly swept away');
 
     $conns = $ref->getProperty('conns');
-    $conns->setAccessible(true);
     $c = $conns->getValue($node);
     $c[1]['lastInbound'] = (int) (microtime(true) * 1000) - 5000; // silent past timeout
     $conns->setValue($node, $c);
@@ -65,7 +64,6 @@ test('F4: idle teardown fires only when enabled', function () {
     [$s] = test_socket_pair();
     feat_inject_keyed($node, $ref, 1, $s, 'peer', str_repeat("\x02", 32));
     $conns = $ref->getProperty('conns');
-    $conns->setAccessible(true);
     $c = $conns->getValue($node);
     $c[1]['lastData'] = (int) (microtime(true) * 1000) - 5000;
     $conns->setValue($node, $c);
@@ -78,7 +76,6 @@ test('F4: idle teardown fires only when enabled', function () {
     [$s2] = test_socket_pair();
     feat_inject_keyed($node2, $ref2, 1, $s2, 'peer', str_repeat("\x02", 32));
     $conns2 = $ref2->getProperty('conns');
-    $conns2->setAccessible(true);
     $c2 = $conns2->getValue($node2);
     $c2[1]['lastData'] = (int) (microtime(true) * 1000) - 5000;
     $conns2->setValue($node2, $c2);

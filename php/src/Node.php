@@ -407,6 +407,11 @@ final class Node
     // getaddrinfo blocks and PHP cannot interrupt it, so the lookup runs in a
     // child process that is killed at the deadline. A literal address is used as
     // given and never reaches a resolver (D29).
+    //
+    // The child writes to files, not pipes, and the parent polls its status:
+    // on Windows a proc_open pipe cannot be made non-blocking, so a read from a
+    // child that never answers blocked until it exited, long past the deadline
+    // (D44). Files and a status poll behave alike on every platform.
     /** @return list<string> */
     private static function resolve(string $host, float $deadline, ?array $resolver = null): array
     {
@@ -417,55 +422,38 @@ final class Node
             return [$host];
         }
         $cmd = $resolver ?? [PHP_BINARY, '-r', self::RESOLVER, '--', $host];
-        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $files = [1 => tempnam(sys_get_temp_dir(), 'bmres'), 2 => tempnam(sys_get_temp_dir(), 'bmres')];
+        if (in_array(false, $files, true)) {
+            throw new \RuntimeException("connect failed to $host: the resolver has nowhere to write");
+        }
+        $clean = static function () use ($files): void {
+            foreach ($files as $f) {
+                @unlink($f);
+            }
+        };
+        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['file', $files[1], 'w'], 2 => ['file', $files[2], 'w']], $pipes);
         if (!is_resource($proc)) {
+            $clean();
             throw new \RuntimeException("connect failed to $host: the resolver could not be started");
         }
         fclose($pipes[0]);
-        $open = [1 => $pipes[1], 2 => $pipes[2]];
-        $got = [1 => '', 2 => ''];
-        foreach ($open as $p) {
-            stream_set_blocking($p, false);
-        }
-        $kill = function (string $why) use ($proc, &$open, $host): never {
-            proc_terminate($proc, 9);
-            foreach ($open as $p) {
-                fclose($p);
-            }
-            proc_close($proc);
-            throw new \RuntimeException("connect failed to $host: $why");
-        };
-        // Until the child closes both pipes and exits. stream_select waits on
-        // the pipes where the OS allows it; on Windows it refuses pipes, so the
-        // short timeout makes the loop a poll there.
         while (true) {
-            $left = $deadline - microtime(true);
-            if ($left <= 0) {
-                $kill('resolving it took longer than the 5 s dial deadline');
-            }
-            if ($open !== []) {
-                $r = array_values($open);
-                $w = $e = null;
-                $wait = min($left, 0.05);
-                @stream_select($r, $w, $e, 0, (int) ($wait * 1e6));
-                foreach ($open as $i => $p) {
-                    $chunk = fread($p, 8192);
-                    if ($chunk !== false && $chunk !== '') {
-                        $got[$i] .= $chunk;
-                    } elseif (feof($p)) {
-                        fclose($p);
-                        unset($open[$i]);
-                    }
-                }
-                continue;
-            }
             $st = proc_get_status($proc);
             if (!$st['running']) {
                 proc_close($proc);
                 break;
             }
+            $left = $deadline - microtime(true);
+            if ($left <= 0) {
+                proc_terminate($proc, 9);
+                proc_close($proc);
+                $clean();
+                throw new \RuntimeException("connect failed to $host: resolving it took longer than the 5 s dial deadline");
+            }
             usleep((int) (min($left, 0.01) * 1e6));
         }
+        $got = [1 => (string) @file_get_contents($files[1]), 2 => (string) @file_get_contents($files[2])];
+        $clean();
         $addrs = array_values(array_filter(array_map('trim', explode("\n", $got[1])), fn ($a) => self::parseIp(explode('%', $a, 2)[0]) !== null));
         if ($st['exitcode'] !== 0 || $addrs === []) {
             throw new \RuntimeException("connect failed to $host: " . (trim($got[2]) !== '' ? trim($got[2]) : 'the lookup returned no address'));

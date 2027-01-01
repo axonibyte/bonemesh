@@ -21,7 +21,6 @@ function lc_node(): array
 function lc_prop(object $node, ReflectionClass $ref, string $name)
 {
     $p = $ref->getProperty($name);
-    $p->setAccessible(true);
     return $p->getValue($node);
 }
 
@@ -30,19 +29,16 @@ function lc_prop(object $node, ReflectionClass $ref, string $name)
 function lc_register(object $node, ReflectionClass $ref, int $id, $sock, string $peer, bool $initiator): void
 {
     $conns = $ref->getProperty('conns');
-    $conns->setAccessible(true);
     $c = $conns->getValue($node);
     $c[$id] = ['sock' => $sock, 'buf' => '', 'phase' => 'established', 'transport' => null, 'peer' => $peer];
     $conns->setValue($node, $c);
     $m = $ref->getMethod('registerLink');
-    $m->setAccessible(true);
     $m->invoke($node, $id, $peer, $initiator);
 }
 
 function lc_close(object $node, ReflectionClass $ref, int $id): void
 {
     $m = $ref->getMethod('closeConn');
-    $m->setAccessible(true);
     $m->invoke($node, $id);
 }
 
@@ -53,7 +49,6 @@ function lc_close(object $node, ReflectionClass $ref, int $id): void
 function lc_inject_conn(object $node, ReflectionClass $ref, int $id, $sock, string $peer): void
 {
     $conns = $ref->getProperty('conns');
-    $conns->setAccessible(true);
     $c = $conns->getValue($node);
     $c[$id] = ['sock' => $sock, 'buf' => '', 'phase' => 'established', 'transport' => null, 'peer' => $peer];
     $conns->setValue($node, $c);
