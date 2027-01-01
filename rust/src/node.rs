@@ -81,7 +81,6 @@ struct Inner {
     table: Mutex<routing::Table>,
     dedup: Mutex<routing::Dedup>,
     reassembler: Mutex<chunk::Reassembler>,
-    keylog_mu: Mutex<()>,
     stop: AtomicBool,
 }
 
@@ -170,7 +169,6 @@ impl Node {
             table: Mutex::new(routing::Table::new(&label)),
             dedup: Mutex::new(routing::Dedup::new(4096)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         });
 
@@ -1097,6 +1095,9 @@ fn th16(h: &[u8]) -> String {
 /// transcript hash. Callers pass the ABSOLUTE i2r/r2i keys (mapping their
 /// role-relative send/receive onto direction), so one inspector reads either
 /// end. A loud warning is printed once per session (epoch 0).
+/// Serializes every key-log write in the process (see write_keylog).
+static KEYLOG_MU: Mutex<()> = Mutex::new(());
+
 fn write_keylog(inner: &Arc<Inner>, epoch: i64, i2r: &[u8], r2i: &[u8], h: &[u8]) {
     if inner.tun.keylog_path.is_empty() {
         return;
@@ -1105,15 +1106,18 @@ fn write_keylog(inner: &Arc<Inner>, epoch: i64, i2r: &[u8], r2i: &[u8], h: &[u8]
     // The whole record is formatted first and handed to the file in one write.
     // `write!` straight to a File issues one write(2) per piece of the format --
     // twelve for this record -- so a reader could see a torn record, and two
-    // nodes sharing the file (each with its own keylog_mu) could interleave
-    // theirs into lines no inspector can parse (#25). One O_APPEND write per
-    // record is what the other six ports do.
+    // nodes sharing the file could interleave theirs into lines no inspector
+    // can parse (#25). One O_APPEND write per record is what the other six
+    // ports do. The lock is the process's, not the node's: appends through
+    // separate handles are atomic on Unix and on NTFS but not everywhere (Wine
+    // emulates them, and lost records there), so nodes in one process never
+    // rely on it.
     let record = format!(
         "BMX3_I2R_TRAFFIC_{epoch} {th} {}\nBMX3_R2I_TRAFFIC_{epoch} {th} {}\n",
         to_hex(i2r),
         to_hex(r2i)
     );
-    let _g = inner.keylog_mu.lock().unwrap();
+    let _g = KEYLOG_MU.lock().unwrap_or_else(|e| e.into_inner());
     let mut opts = std::fs::OpenOptions::new();
     opts.append(true).create(true);
     // The file holds session keys, so one this node creates is its owner's
@@ -1240,7 +1244,6 @@ mod lifecycle_tests {
             table: Mutex::new(routing::Table::new("self")),
             dedup: Mutex::new(routing::Dedup::new(16)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
@@ -1276,7 +1279,6 @@ mod lifecycle_tests {
             table: Mutex::new(routing::Table::new("self")),
             dedup: Mutex::new(routing::Dedup::new(16)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
@@ -1327,7 +1329,6 @@ mod lifecycle_tests {
             table: Mutex::new(routing::Table::new("self")),
             dedup: Mutex::new(routing::Dedup::new(16)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
@@ -1616,7 +1617,6 @@ mod transport_fault_tests {
             table: Mutex::new(routing::Table::new("self")),
             dedup: Mutex::new(routing::Dedup::new(16)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
@@ -1890,7 +1890,6 @@ mod sendlock_tests {
             table: Mutex::new(routing::Table::new(label)),
             dedup: Mutex::new(routing::Dedup::new(4096)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
@@ -2176,7 +2175,6 @@ mod hwm_tests {
             table: Mutex::new(routing::Table::new("self")),
             dedup: Mutex::new(routing::Dedup::new(16)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         });
         Node { inner, port: 0, wake: UNUSED_WAKE }
@@ -2485,10 +2483,12 @@ mod socket_tests {
 
 #[cfg(test)]
 mod keylog_tests {
-    //! #25: a keylog record reaches the file whole. Nodes in one process each
-    //! hold their own keylog_mu, so nothing but the write itself keeps one
-    //! node's record from landing inside another's -- tests/keylog_test.rs runs
-    //! two such nodes against one file.
+    //! #25: a keylog record reaches the file whole, and none goes missing.
+    //! Each record is one O_APPEND write, and nodes in one process also share
+    //! one lock (KEYLOG_MU). On Unix the append alone keeps four writers'
+    //! records whole and complete; under Wine it did not (1598 of 1600 lines
+    //! in the Windows tenant run), which is what the process-wide lock fixes.
+    //! tests/keylog_test.rs runs two such nodes against one file.
     //!
     //! What this does NOT prove: that a reader can never observe a record half
     //! written. A single write(2) is not promised atomic against a concurrent
@@ -2515,7 +2515,6 @@ mod keylog_tests {
             table: Mutex::new(routing::Table::new("self")),
             dedup: Mutex::new(routing::Dedup::new(16)),
             reassembler: Mutex::new(chunk::Reassembler::new()),
-            keylog_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
