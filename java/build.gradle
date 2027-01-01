@@ -28,10 +28,26 @@ dependencies {
   api "org.json:json:20250517" // org.json types appear in the public API
   testImplementation 'org.junit.jupiter:junit-jupiter:6.1.3'
   testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+  // JUnit's console launcher, for the Windows run in .reaper.toml (below).
+  testRuntimeOnly 'org.junit.platform:junit-platform-console'
 }
 
 test {
   useJUnitPlatform()
+}
+
+// The reaper tenant also runs the suite with a Windows JDK under Wine. Gradle does
+// not run there, so the compiled tests run through JUnit's console launcher on the
+// classpath Gradle's own test task uses, which this task writes out, one path per
+// line.
+tasks.register('writeTestClasspath') {
+  def cp = sourceSets.test.runtimeClasspath
+  def out = layout.buildDirectory.file('test-classpath.txt')
+  inputs.files(cp)
+  outputs.file(out)
+  doLast {
+    out.get().asFile.text = cp.files.collect { it.absolutePath }.join('\n') + '\n'
+  }
 }
 
 eclipse {

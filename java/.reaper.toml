@@ -10,16 +10,33 @@ guests = ["ubuntu-26.04"]
 exec = "container"
 
 [build]
-# eclipse-temurin:25-jdk, pinned by manifest-list digest.
-image = "docker.io/library/eclipse-temurin@sha256:e787e08ef76f4c16866108cd7f9fcd96a68eef3ac6cc76866897d4d02d5a2262"
-cmd = "GRADLE_USER_HOME=\"$REAPER_CACHE_GRADLE\" ./gradlew --no-daemon testClasses"
-cache = ["gradle"]
+# eclipse-temurin:25.0.4_7-jdk-resolute (Ubuntu 26.04), pinned by manifest-list
+# digest: the same JDK 25.0.4+7 as the image this replaced, on the Ubuntu whose
+# Wine is 10.0, for the Windows run below. The build also writes the test
+# classpath that run uses.
+image = "docker.io/library/eclipse-temurin@sha256:f2684bab60c88c4e527410ab4ef05438cfad5e697de374cfe443e6131bc8bf68"
+cmd = "GRADLE_USER_HOME=\"$REAPER_CACHE_GRADLE\" ./gradlew --no-daemon testClasses writeTestClasspath"
+# win holds the Windows JDK download and the Wine prefix: they are too large for
+# the guest's root disk.
+cache = ["gradle", "win"]
 
 [run]
 # No pipes: /bin/sh may be dash (no pipefail), and the suite's exit status is
 # the whole point. Reports are copied out even on failure, then the status is
 # re-raised.
-cmd = "GRADLE_USER_HOME=\"$REAPER_CACHE_GRADLE\" ./gradlew --no-daemon test; s=$?; cp -R build/reports \"$REAPER_OUT\"/ 2>/dev/null; exit $s"
+#
+# Then the same compiled tests under Wine 10 (Ubuntu's 64-bit wine64-stable),
+# with the Windows build of the same Temurin JDK 25.0.4+7, pinned by sha256.
+# Gradle does not run under Wine: JUnit's console launcher runs the test classes
+# on the classpath Gradle's test task uses (written by writeTestClasspath, mapped
+# onto Wine's Z: drive), with every class name included as Gradle includes them,
+# and fails if it finds no tests. The pattern is .+ rather than .* because the
+# Windows java launcher expands wildcards in its arguments. This container does
+# not keep what [build] installed, so Wine is installed here. Wine runs Winsock
+# over Linux sockets: it proves the JDK's Windows networking paths and Windows'
+# IPV6_V6ONLY-on default, but not a real Windows kernel's quirks. Both suites
+# always run; the step fails if either does.
+cmd = "export GRADLE_USER_HOME=\"$REAPER_CACHE_GRADLE\"; ./gradlew --no-daemon test; s=$?; cp -R build/reports \"$REAPER_OUT\"/ 2>/dev/null; C=\"$REAPER_CACHE_WIN\"; Z=\"$C/OpenJDK25U-jdk_x64_windows_hotspot_25.0.4_7.zip\"; SUM=7caab7db43bf4b94a2e6252c699e70d90084f9aa7c943cd3414761fd540937ae; W=/usr/bin/wine64-stable; w=1; { ./gradlew --no-daemon -q writeTestClasspath && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wine64 unzip curl >/dev/null && $W --version && { echo \"$SUM  $Z\" | sha256sum -c --quiet 2>/dev/null || curl -sSfL -o \"$Z\" https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.4%2B7/OpenJDK25U-jdk_x64_windows_hotspot_25.0.4_7.zip; } && echo \"$SUM  $Z\" | sha256sum -c && rm -rf \"$C/jdk\" && mkdir \"$C/jdk\" && unzip -q \"$Z\" -d \"$C/jdk\" && export WINEPREFIX=\"$C/wineprefix\" && rm -rf \"$WINEPREFIX\" && { WINEDEBUG=-all $W wineboot --init >/dev/null 2>&1; true; } && WINEDEBUG=-all $W \"$C\"/jdk/jdk-25.0.4+7/bin/java.exe -version && WINEDEBUG=-all $W \"$C\"/jdk/jdk-25.0.4+7/bin/java.exe -cp \"$(sed 's#^#Z:#' build/test-classpath.txt | paste -sd ';' -)\" org.junit.platform.console.ConsoleLauncher execute --scan-class-path \"Z:$PWD/build/classes/java/test\" --include-classname '.+' --fail-if-no-tests --disable-banner --details=summary; } > \"$REAPER_OUT\"/winetest.log 2>&1 && w=0; cat \"$REAPER_OUT\"/winetest.log; echo \"unix suite rc=$s, windows suite under wine rc=$w\"; [ $s -eq 0 ] && [ $w -eq 0 ]"
 
 [sync]
 exclude = ["/build/", "/.gradle/", "/out/"]
