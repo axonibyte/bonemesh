@@ -189,7 +189,7 @@ pub(crate) fn resolve_within(
             Err(io::Error::new(io::ErrorKind::TimedOut, format!("dial deadline passed resolving {host}")))
         }
         Err(RecvTimeoutError::Disconnected) => {
-            Err(io::Error::new(io::ErrorKind::Other, format!("resolving {host}: the lookup thread died")))
+            Err(io::Error::other(format!("resolving {host}: the lookup thread died")))
         }
     }
 }
