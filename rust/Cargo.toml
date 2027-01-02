@@ -1,6 +1,6 @@
 [package]
 name = "bonemesh"
-version = "3.5.0"
+version = "3.6.0"
 edition = "2021"
 description = "BoneMesh v3 — Rust implementation"
 repository = "https://forge.axonibyte.com/axonibyte/bonemesh"

@@ -85,7 +85,7 @@ Everything underneath — identity, encryption, framing, routing metrics — is 
   Within a single version there is no such caveat: the 49-cell interop matrix sends
   96 KB in every pair.
 
-## Notes for the next release (unreleased)
+## Notes for 3.6.0
 
 - **Nothing on the wire changed.** These are parity, security and release
   fixes; a mixed mesh interoperates.
